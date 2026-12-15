@@ -1,94 +1,91 @@
 [English](README.md) | [日本語](README.ja.md)
 
-# tsuki-anima-rs
+# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.1.0`
 
-**`tsuki-anima-rs`** は、**Anima 2B DiT**（`28 blocks`, `dim=2048`, `mlp_dim=8192`, `16 heads`, `ctx_dim=1024`）向けの **純 Rust + カスタム CUDA C++ LoRA 学習エンジン** です。**Python / PyTorch / C ランタイム依存ゼロ**、かつ **量子化ゼロ（精度劣化なし）** で動作します。
+**Anima 2B DiT** 向けの、**Python・PyTorch・仮想環境（venv）不要**、かつ **量子化なし** で動く純 Rust + CUDA 製 LoRA 学習ツールです。
 
-ストリーミング Safetensors I/O、画像前処理、純 Rust トークナイザ、Wan2.1 / Qwen-Image 3D 因果畳み込み VAE エンコード、Qwen3-0.6B + 6 層 LLMAdapter テキストエンコード、Canary Null-Space (`U0`) 保護、チェックポイント付き DiT 逆伝播、閉形式 Woodbury / Reduced-Rank Ridge (RRR) ソルバ、ComfyUI 互換 BF16 Safetensors LoRA 出力（`280` ペア / `840` テンソル）までを単一バイナリで完結させます。
+画像・キャプション・ベースモデルを用意するだけで、画像リサイズ、テキストエンコード、LoRA 学習、**ComfyUI でそのまま使える `.safetensors` 出力** までを単一の実行ファイルで完結できます。
 
----
-
-## 主な特徴とアーキテクチャ
-
-### 1. ランタイム依存ゼロの純 Rust 構成
-- **単一バイナリ + CUDA Toolkit のみ**: Rust 側の直接依存は純 Rust の `image = "0.25"`（PNG/JPEG/WebP デコードと Lanczos3 リサイズ、推移的依存を含め計 `22` クレートすべてパーミッシブライセンス）のみ。Python、PyTorch、libtorch、C++ 製 SentencePiece 等は一切不要です。
-- **低メモリ・ストリーミング I/O**（`src/safetensors.rs`）: ファイル全体の `mmap` / 一括展開を行わないストリーミング Safetensors リーダ＆アトミックライタを自前実装。
-- **内蔵エンコーダ＆トークナイザ**:
-  - `src/vae.rs`: Wan2.1 / Qwen-Image 3D Causal Conv VAE エンコーダ（静止画 `T = 1` 高速パス）。
-  - `src/tokenizer_qwen.rs` / `src/tokenizer_t5.rs`: 純 Rust Qwen2.5/Qwen3 byte-level BPE および T5 SentencePiece Unigram トークナイザ。
-  - `src/qwen3.rs` / `src/llm_adapter.rs`: 純 Rust + CUDA 実装の Qwen3-0.6B および 6 層 LLMAdapter。
-
-### 2. 量子化なしの学習パイプライン
-すべての高速化は **ビット完全一致（bit-exact）** または **CPU `f64` 同等精度** を維持して実装されています（ベース重み・活性は BF16、LoRA 重み・勾配・オプティマイザ状態は FP32、線形代数は FP64）：
-- **Character モード（`--mode character`）**:
-  - **Phase A（`src/phase_a.rs`）**: FFN 凍結・Attention のみのチェックポイント逆伝播（`AdamW`）、3 バケット Canary Null-Space (`U0`) 行空間射影（`src/canary.rs`）、Velocity アンカー正則化。
-  - **Phase B（`src/phase_b.rs`）**: 低ノイズ領域の MLP 精密化（`YunagiNorMuon` / `AdamW`、Woodbury ウォームスタート対応）と Velocity Drift Ray Line Search（`src/line_search.rs`）。
-- **Style モード（`--mode style`）**:
-  - $O(1)$-VRAM Woodbury / Reduced-Rank Ridge (RRR) 閉形式ソルバ（`src/woodbury.rs`）＋ Equal-Drift NNQP 深さ別ブロック予算配分（`src/depth_budget.rs`）＋ Velocity Drift Ray Line Search（＋任意で精密化）。
-- **分散低減タイムステップサンプリング（`src/timestep_sampler.rs`）**: `RayFlow` / `logit_normal` 重点サンプリングおよび GPU カウンタベース `SplitMix64` Rectified Flow ノイズ・ターゲット直接生成。
-
-### 3. カスタム CUDA カーネル＆メモリ設計（`kernels/tsuki_cuda.cu`）
-- **手書き SM 8.0+ Tensor Core FlashAttention-2**: Forward / Backward 双方を実装し、形状ごとの CUDA Event オートチューン（`TSUKI_FA2_BWD_MODE=auto` で 2-kernel `b64`/`b128`/`b32q64` と 1-kernel を実測選択）に対応。
-- **ハードウェア適応型 VRAM 管理（`src/dit/workspace.rs`, `src/vram.rs`）**:
-  - `--grad-ckpt <full|mlp|none|auto>` は実行時に `cudaMemGetInfo`（`dev.mem_info()`）から空き VRAM を照会し、`--vram-reserve-mb`（既定 `1536` MiB）を差し引いて自動構成するため、8 GB GPU（RTX 4060 等）から 22+ GB GPU（L4 等）まで単一バイナリで適応します。
-  - 256B アライン静的 `VramArena`、キャパシティ再利用型 `LoraHCache`、空き VRAM 予算連動型 `MlpH1Cache` により、アスペクト比バケット切替（`cap_l`, `cap_ctx_len`）時も `cudaFree` / `cudaMalloc` なしでバッファを再利用します。
-- **融合＆バッチ化 GPU 演算**:
-  - ベース SA QKV 融合 GEMM（`TSUKI_BASE_QKV_FUSED=1`）、LoRA down 行列パック（`TSUKI_LORA_PACKED=1`）。
-  - GPU 直接 RF ノイズ生成カーネル（`k_rf_noisy_splitmix64_bf16_f32`）とマルチテンソルバッチ化カーネル（`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`）。
+- **環境構築がラク**: 直接の Rust 依存は純 Rust の `image` クレート 1 つだけ。Python や PyTorch の依存地獄は一切ありません（必要なのは NVIDIA CUDA Toolkit のみ）。
+- **画質を落とさない（量子化ゼロ）**: ベース重み・活性は BF16、LoRA 重み・勾配・オプティマイザ状態は FP32、線形代数は FP64 で計算します。
+- **8 GB 〜 24+ GB GPU に自動適応**: `--grad-ckpt auto` が実行時の空き VRAM を調べてキャッシュ量を自動調整するため、RTX 4060 (8 GB) でも L4 (22 GB) でも同じバイナリで動きます。
+- **ベースモデルの破壊を防止**: Canary Null-Space (`U0`) 保護と Velocity-Drift ラインサーチにより、元の画風や構図能力を守りながら学習できます。
 
 ---
 
-## ベンチマーク実測（Google Colab L4, `sm_89`, 22 GiB, 72W TDP）
+## 学習モードの選び方
 
-計測条件: `--mode character --rank 32 --alpha 32 --phase-a-steps 260 --phase-a-grad-accum 2 --phase-b-refine-steps 45 --seed 2026 --grad-ckpt auto --profile`（キャッシュ済み学習画像 14 枚、Canary 32 枚）
-
-| バージョン | 合計時間 | ピーク VRAM | Final Canary Drift | 平均 GPU 使用率 | 平均 SM クロック / 電力 | 変更点・実測メモ |
-|---|---:|---:|---:|---:|---:|---|
-| **v6** | `752.825 s` | `11,492 MiB` | `0.018786` | — | — | 選択的 checkpointing ベースライン |
-| **v8** | `686.618 s` | `14,236 MiB` | `0.018604` | `95.7%` | `1183.5 MHz` / `70.6 W` | FullFat ckpt、ベース SA QKV 融合、LoRA パック、`LoraHCache`、FA2 オートチューン |
-| **v9** | `689.886 s` | `16,028 MiB` | `0.018604` | **`98.2%`** | `1156.7 MHz` / **`71.5 W`** | + `MlpH1Cache`（Phase B `Gelu`: `84 → 56 calls/pass`, `-28.4%`）、GPU `SplitMix64` RF、バッチ化カーネル、バケットキャッシュ再利用（ホスト隙間 `-7.38 s`） |
-
-> [!NOTE]
-> **v9** ではホスト側オーバーヘッド削減により GPU 使用率が `95.7%` → **`98.2%`** まで張り付いた結果、平均電力が L4 の **72 W TDP 上限** 近傍（`71.5 W`）に達し、平均 SM クロックが `2.26%` 低下（`1183.5 → 1156.7 MHz`）したため壁時計時間は横ばいとなりました（`final_canary_drift = 0.018604` は完全一致）。L4 ではすでに電力・演算律速に達しており、残ボトルネックの約 74.5% は **`BaseGemm` (~43.5%)** と **`Fa2Bwd` (~31.0%)** です。
+| モード | 向いている用途 | 仕組み（ざっくり解説） |
+|---|---|---|
+| `--mode character` | キャラクター・衣装・特定モチーフ | `U0` 射影でベース知識を保護しつつ Attention 層を逆伝播で学習し、低ノイズ領域で MLP 層を追加調整します。 |
+| `--mode style` | 画風・塗り・ライティング・雰囲気 | 閉形式の Woodbury / Reduced-Rank Ridge ソルバ＋深さ別予算配分＋ラインサーチで高速にスタイルを抽出します（追加調整も可）。 |
 
 ---
 
-## 動作要件とビルド
+## 動作要件と事前に用意するもの
 
-### 必要環境
-- **NVIDIA GPU**: Compute Capability **>= SM 8.0**（Ampere / Ada / Hopper / Blackwell — FlashAttention-2 の `mma.sync` / `cp.async` 命令が必須）。
-- **CUDA Toolkit**: `nvcc`, `cudart`, `cublas`, `cublasLt`（Linux CUDA 13.0 および Windows CUDA Toolkit で動作確認）。
+### システム要件
+- **GPU**: Compute Capability **SM 8.0 以上** の NVIDIA GPU（RTX 30 / 40 / 50 シリーズ、L4、A100、H100 — FlashAttention-2 の Tensor Core 命令に必須）。
+- **CUDA Toolkit**: `nvcc`, `cudart`, `cublas`, `cublasLt`（Linux CUDA 13.0 および Windows CUDA Toolkit で動作確認済み）。
 - **Rust**: Stable Rust（2021 edition）。
-- **Windows 環境**: MSVC Build Tools（VS 2022 / VS 18 の `cl.exe` + `lib.exe` + Windows 10 SDK、`build.rs` が自動検出）。
+- **Windows のみ**: Visual Studio / MSVC Build Tools（`cl.exe`, `lib.exe`, Windows 10 SDK。`build.rs` が自動検出します）。
 
-### ビルド手順
+### 各自で用意するモデル・トークナイザファイル
+このリポジトリにはモデル本体は同梱されていません。以下を手元に用意してください：
+1. **Anima 2B DiT**（`.safetensors`）
+2. **Wan2.1 / Qwen-Image VAE**（`.safetensors`）
+3. **Qwen3-0.6B テキストエンコーダ**（`.safetensors`）
+4. **Qwen トークナイザのフォルダ**（中に `vocab.json` と `merges.txt` が入っているもの）
+5. **T5 トークナイザファイル**（HuggingFace 形式の `tokenizer.json`）
+
+---
+
+## クイックスタート
+
+### Step 1: クローンとビルド
+
 ```bash
-# 対象 GPU アーキテクチャを指定してリリースビルド（例: RTX 4060 / L4 は sm_89、RTX 3090 は sm_86、A100 は sm_80）
+git clone https://github.com/nyanmi-1828/Tsuki_anima_lora_factory_rs.git
+cd Tsuki_anima_lora_factory_rs
+```
+
+お使いの GPU に合わせて `TSUKI_CUDA_ARCH` を指定してビルドします（未指定時は `x86_64` で `sm_80,sm_86,sm_89`、`aarch64` で `sm_121` 向けになります）：
+
+| GPU の例 | `TSUKI_CUDA_ARCH` |
+|---|---|
+| A100 | `sm_80` |
+| RTX 3060 / 3080 / 3090 | `sm_86` |
+| RTX 4060 / 4070 / 4090 / NVIDIA L4 | `sm_89` |
+
+```bash
 TSUKI_CUDA_ARCH=sm_89 cargo build --release
 ```
-- `TSUKI_CUDA_ARCH` 未指定時、`build.rs` は `x86_64` で `sm_80,sm_86,sm_89`、`aarch64` で `sm_121` を既定値とします。
 
-動作確認：
+ビルドできたら、GPU 認識とカーネル動作を自己診断で確認します：
+
 ```bash
 ./target/release/tsuki-anima-rs probe
 ./target/release/tsuki-anima-rs selftest
 ```
 
----
+### Step 2: 学習データフォルダを用意する
 
-## CLI の使い方
+学習用画像（`.png` / `.jpg` / `.jpeg` / `.webp`）と、同じファイル名・拡張子 `.txt` のキャプションファイルを 1 つのフォルダに並べます：
 
-### サブコマンド一覧
-- `probe` — CUDA デバイス、SM 数、BF16/FP8 対応、VRAM 容量を確認。
-- `selftest` — CUDA カーネル、cuBLAS/cuBLASLt GEMM、BF16 キャスト、Safetensors、NaN 保持などの自己診断を実行。
-- `inspect` — `.safetensors` ファイル内のテンソル名・dtype・shape を表示。
-- `precompute` — 学習画像（VAE）とキャプション（Qwen3 + LLMAdapter）を事前エンコードして `.safetensors` キャッシュを生成（Canary 生成にも対応）。
-- `train` — Anima DiT LoRA を学習（`--mode style|character`）し、ComfyUI 互換 `.safetensors` を出力。
-- `encode-text` / `encode-image` / `dit-forward` / `dit-gradcheck` / `m32-parity` — 単体検証・パリティ確認用サブコマンド。
+```text
+dataset_raw/
+├── sample_01.png
+├── sample_01.txt
+├── sample_02.jpg
+├── sample_02.txt
+└── ...
+```
 
-### 実行例
+### Step 3: 事前エンコード（キャッシュ作成）
+
+画像（VAE）とキャプション（Qwen3 + LLMAdapter）を最初にまとめてエンコードし、高速な `.safetensors` キャッシュとベース破壊監視用の Canary セットを作成します：
+
 ```bash
-# 1. データセット＆Canary の事前エンコード
 ./target/release/tsuki-anima-rs precompute \
   --images-dir ./dataset_raw \
   --out-dir ./dataset_cache \
@@ -97,14 +94,19 @@ TSUKI_CUDA_ARCH=sm_89 cargo build --release
   --qwen3 ./models/qwen3.safetensors \
   --dit ./models/anima_dit.safetensors \
   --qwen-tok-dir ./tokenizers/qwen \
-  --t5-tok ./tokenizers/t5/spiece.model
+  --t5-tok ./tokenizers/t5/tokenizer.json
+```
 
-# 2. 動的 activation checkpointing 付きで character LoRA を学習
+### Step 4: LoRA を学習する
+
+**キャラクター学習の例：**
+
+```bash
 ./target/release/tsuki-anima-rs train \
   --dit ./models/anima_dit.safetensors \
   --cache-dir ./dataset_cache \
   --canary-dir ./canary_cache \
-  --out ./out/my_anima_lora.safetensors \
+  --out ./out/my_character_lora.safetensors \
   --report-json ./out/train_report.json \
   --mode character \
   --rank 32 --alpha 32 \
@@ -112,9 +114,93 @@ TSUKI_CUDA_ARCH=sm_89 cargo build --release
   --phase-b-refine-steps 45 \
   --grad-ckpt auto --vram-reserve-mb 1536
 ```
-全オプションは `tsuki-anima-rs train --help` / `tsuki-anima-rs precompute --help` で確認できます。
 
-### 環境変数
+**スタイル（画風）学習の例：**
+
+```bash
+./target/release/tsuki-anima-rs train \
+  --dit ./models/anima_dit.safetensors \
+  --cache-dir ./dataset_cache \
+  --canary-dir ./canary_cache \
+  --out ./out/my_style_lora.safetensors \
+  --report-json ./out/train_report.json \
+  --mode style \
+  --rank 32 --alpha 32 \
+  --grad-ckpt auto --vram-reserve-mb 1536
+```
+
+### Step 5: ComfyUI で使う
+
+出力された `./out/my_character_lora.safetensors`（`280` ペア / `840` BF16 テンソル）を ComfyUI の `models/loras/` フォルダに入れれば、通常の LoRA ローダーノードからそのまま読み込めます。
+
+---
+
+## VRAM 調整と `v0.1.0` 実測パフォーマンス
+
+### GPU メモリに合わせた調整
+- `--grad-ckpt auto`（推奨）は実行時に `cudaMemGetInfo` で空き VRAM を取得し、`--vram-reserve-mb`（既定 `1536` MiB）を残した範囲で活性キャッシュを自動確保します。
+- 手動で `full`（最小 VRAM）、`mlp`（MLP のみキャッシュ）、`none`（全 28 ブロックキャッシュ）や `--grad-ckpt-keep-blocks <N>`（キャッシュするブロック数上限）を指定することも可能です。
+
+### `v0.1.0` 実測ベンチマーク（NVIDIA L4, `sm_89`, 22 GiB, 72W TDP）
+計測条件: `--mode character`（`rank=32`, `alpha=32`, Phase A `260` steps × `grad_accum=2`, Phase B refine `45` steps, 学習画像 `14` 枚, Canary `32` 枚, `--grad-ckpt auto`）
+
+| 計測項目 | `v0.1.0` 実測値 |
+|---|---:|
+| **合計実行時間** | `689.886 s`（約 11.5 分） |
+| **ピーク VRAM** | `16,028 MiB` |
+| **Final Canary Drift** | `0.018604` |
+| **平均 GPU 使用率** | `98.2%` |
+| **平均消費電力 / SM クロック** | `71.5 W`（72W TDP 上限） / `1156.7 MHz` |
+
+---
+
+## 技術詳細（開発者向け）
+
+<details>
+<summary>アーキテクチャと学習アルゴリズム</summary>
+
+- **対象モデル**: Anima 2B DiT（`28` blocks, `DIT_DIM=2048`, `DIT_MLP_DIM=8192`, `16` heads, `DIT_CTX_DIM=1024`）。出力 LoRA は `280` ペア（28 ブロック × 10 線形層: Self Q/K/V/Out, Cross Q/K/V/Out, MLP FC1/FC2）= `840` 個の ComfyUI 互換 BF16 テンソル。
+- **モジュール構成 (`src/`)**:
+  - `src/safetensors.rs`: ファイル全体の `mmap`/一括展開を行わないストリーミング Safetensors リーダ＆アトミックライタ。
+  - `src/vae.rs`: Wan2.1 / Qwen-Image 3D 因果畳み込み VAE エンコーダ（静止画 `T = 1` 高速パス）。
+  - `src/tokenizer_qwen.rs` / `src/tokenizer_t5.rs`: 純 Rust Qwen2.5/Qwen3 byte-level BPE（`vocab.json` + `merges.txt`）および T5 SentencePiece Unigram（`tokenizer.json`）トークナイザ。
+  - `src/qwen3.rs` / `src/llm_adapter.rs`: 純 Rust + CUDA 実装の Qwen3-0.6B および 6 層 LLMAdapter。
+  - `src/dit/` (`mod.rs`, `lora_ops.rs`, `workspace.rs`, `tests.rs`): 28 ブロック Anima DiT の Forward & チェックポイント付き Backward エンジン。
+  - `src/canary.rs`: FP64 精度の 3 バケット Canary Null-Space (`U0`) 抽出・統合。
+  - `src/phase_a.rs` / `src/phase_b.rs`: Attention のみチェックポイント学習（`AdamW` / `YunagiNorMuon`＋`U0` 行空間射影）と低ノイズ MLP 精密化。
+  - `src/woodbury.rs`, `src/depth_budget.rs`, `src/line_search.rs`: $O(1)$-VRAM Woodbury / Reduced-Rank Ridge ソルバ、Equal-Drift NNQP 深さ別予算配分、Velocity Drift Ray Line Search。
+  - `src/timestep_sampler.rs`: `RayFlow` / `logit_normal` 分散低減タイムステップサンプリングとカウンタベース `SplitMix64`。
+  - `src/vram.rs`: RAII GPU バッファ（`GpuBuf`）と 256B アライン静的 `VramArena`。
+
+</details>
+
+<details>
+<summary>カスタム CUDA カーネルと最適化実装 (kernels/tsuki_cuda.cu)</summary>
+
+- **手書き SM 8.0+ Tensor Core FlashAttention-2**: Forward / Backward を実装し、形状ごとの CUDA Event オートチューン（`TSUKI_FA2_BWD_MODE=auto`）により 2-kernel（`b64` / `b128` / `b32q64`）と 1-kernel を実測で自動選択します。
+- **バケット切替時の VRAM 再利用**: `LoraHCache` と空き VRAM 予算連動の `MlpH1Cache` はワークスペース最大容量（`cap_l`, `cap_ctx_len`）基準で確保されるため、アスペクト比バケットが切り替わっても `cudaFree` / `cudaMalloc` なしでそのまま再利用されます。
+- **融合＆バッチ化 GPU カーネル**:
+  - ベース SA QKV 融合 GEMM（`TSUKI_BASE_QKV_FUSED=1`）、LoRA down 行列パック（`TSUKI_LORA_PACKED=1`）。
+  - GPU 直接 Rectified Flow ノイズ・ターゲット生成（`k_rf_noisy_splitmix64_bf16_f32`）。
+  - マルチテンソルバッチ化カーネル（`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`）。
+- **L4 GPU プロファイル内訳（`--profile`）**: GPU 使用率 `98.2%`（`71.5 W / 72 W` TDP）到達時の Phase A GPU 時間は `BaseGemm`（`43.5%`）と `Fa2Bwd`（`31.0%`）が大半を占め、次いで `Fa2Fwd`（`9.2%`）、`LoraGemm`（`6.4%`）となっています。
+
+</details>
+
+<details>
+<summary>サブコマンド一覧と環境変数リファレンス</summary>
+
+**サブコマンド一覧：**
+- `probe` — CUDA デバイス、SM 数、BF16/FP8 対応、VRAM 容量を確認。
+- `selftest` — CUDA カーネル、cuBLAS/cuBLASLt GEMM、BF16 キャスト、Safetensors、NaN 保持などの自己診断を実行。
+- `inspect` — `.safetensors` 内のテンソル名・dtype・shape を表示。
+- `precompute` — 学習画像・キャプション（＋任意で Canary）をエンコードして `.safetensors` キャッシュを生成。
+- `train` — Anima DiT LoRA を学習（`--mode style|character`）し ComfyUI 互換 `.safetensors` を出力。
+- `encode-text` / `encode-image` / `dit-forward` / `dit-gradcheck` / `m32-parity` — 単体検証・パリティ確認用サブコマンド。
+
+全フラグは `tsuki-anima-rs train --help` / `tsuki-anima-rs precompute --help` で確認できます。
+
+**環境変数：**
 
 | 環境変数 | 既定値 | 説明 |
 |---|---|---|
@@ -129,9 +215,10 @@ TSUKI_CUDA_ARCH=sm_89 cargo build --release
 | `TSUKI_PROFILE` | `0` | CUDA Event プロファイラ有効化（`1`/`true`、`--profile` でも有効）。 |
 | `TSUKI_CUDA_SYNC` | `0` | 全 CUDA 呼び出し後に同期してデバッグ（`1`/`true`）。 |
 
----
+</details>
 
-## テストとメモリ安全性検証
+<details>
+<summary>単体テストと compute-sanitizer 検証</summary>
 
 ```bash
 # リリース版単体テスト全実行（sm_89 実機確認: 87 passed, 0 failed, 2 ignored）
@@ -141,15 +228,27 @@ TSUKI_CUDA_ARCH=sm_89 cargo test --release
 compute-sanitizer --tool memcheck target/release/deps/tsuki_anima_rs-<lib_hash>.exe \
   dit::tests::test_h_caches_reuse_vram_across_bucket_reconfigure --exact --nocapture
 ```
-> [!TIP]
-> `Cargo.toml` には `[lib] tsuki_anima_rs` と `[[bin]] tsuki-anima-rs` の両方があるため、`compute-sanitizer` には `cargo test` 出力の `Running unittests src/lib.rs (...)` 側の実行ファイルを指定してください。
+> `Cargo.toml` には `[lib] tsuki_anima_rs` と `[[bin]] tsuki-anima-rs` の両方があるため、`compute-sanitizer` には `cargo test` 出力の `Running unittests src/lib.rs (...)` 側のバイナリを指定してください（`src/main.rs` 側はテスト 0 件です）。
+
+</details>
 
 ---
 
-## ライセンス・依存クレート・権利表記
+## 謝辞・参考リポジトリ
 
-- **本プロジェクトのライセンス**: **MIT License**（[LICENSE](LICENSE) を参照）。
-- **Rust 依存クレート**: `Cargo.lock` 内の全 22 クレート（直接依存 `image 0.25` および純 Rust 推移的依存）はすべてパーミッシブライセンス（`MIT`, `Apache-2.0`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`）であり、コピーレフト系依存は含みません。
-- **NVIDIA CUDA Toolkit**: 本リポジトリは独自の CUDA C++ カーネル（`kernels/tsuki_cuda.cu`）を含み、ビルド時にユーザー環境の `cudart` / `cublas` / `cublasLt` へ動的リンクします。NVIDIA のバイナリやヘッダは再配布していないため、利用者は NVIDIA CUDA Toolkit EULA に従って利用してください。
-- **モデル重み・トークナイザ**: 本リポジトリにはモデルの重みファイルやトークナイザファイルは同梱されません。Anima DiT、Qwen3、Wan2.1 VAE 等の各モデルは元の配布元のライセンスに従って各自ご用意ください。
+本プロジェクトの設計とアルゴリズムは、[raspy135](https://github.com/raspy135) 氏による以下の 2 つのリポジトリを大いに参考にしています：
+
+- **[raspy135/Tsuki](https://github.com/raspy135/Tsuki)** — Anima DiT 向け LoRA 学習に応用した $O(1)$-VRAM 継続学習の考え方（Canary Null-Space `U0` 射影、閉形式 Woodbury / Reduced-Rank Ridge 解法、深さ別予算配分、Velocity-Drift ラインサーチ等）の参考元。
+- **[raspy135/Yunagi](https://github.com/raspy135/Yunagi)**（MIT）— `YunagiNorMuon` オプティマイザの設計（Damped Spectral Orthogonalization・NorMuon・Cautious Weight Decay）およびコンシューマ GPU 向け省メモリ純 Rust/CUDA 学習アーキテクチャの参考元。
+
+なお、`tsuki-anima-rs` は Anima 2B DiT と ComfyUI LoRA ワークフロー向けに一から独立実装したクリーンルーム Rust + CUDA コードです（`raspy135/Tsuki` からのソースコード流用はありません）。
+
+---
+
+## ライセンスと権利表記
+
+- **プロジェクトライセンス**: **MIT License**（[LICENSE](LICENSE)）。
+- **依存クレート**: `Cargo.lock` 内の全 `22` クレート（直接依存 `image 0.25`＋純 Rust 推移的依存）はすべてパーミッシブライセンス（`MIT`, `Apache-2.0`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`）で、コピーレフト系依存は含みません。
+- **NVIDIA CUDA Toolkit**: 独自の CUDA C++ カーネル（`kernels/tsuki_cuda.cu`）を含み、ビルド時にユーザー環境の `cudart` / `cublas` / `cublasLt` へ動的リンクします。NVIDIA のバイナリやヘッダは再配布していないため、NVIDIA CUDA Toolkit EULA に従ってご利用ください。
+- **モデル重み・トークナイザ**: 同梱していません。各配布元のライセンスに従って各自ご用意ください。
 - **互換性**: ComfyUI の Anima LoRA Safetensors 形式と互換性を持つ独立したクリーンルーム Rust/CUDA 実装です。

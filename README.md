@@ -1,94 +1,91 @@
 [English](README.md) | [日本語](README.ja.md)
 
-# tsuki-anima-rs
+# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.1.0`
 
-**`tsuki-anima-rs`** is a pure Rust + custom CUDA C++ LoRA training engine for **Anima 2B DiT** (`28 blocks`, `dim=2048`, `mlp_dim=8192`, `16 heads`, `ctx_dim=1024`), built with **zero Python, PyTorch, or C runtime dependencies** and **zero quantization**.
+A standalone, fast, **pure Rust + CUDA** LoRA trainer for **Anima 2B DiT** that runs **without Python, PyTorch, or virtual environments**, and **without quantization**.
 
-It handles the entire pipeline in a single static binary — streaming Safetensors I/O, image preprocessing, pure-Rust tokenizers, Wan2.1 / Qwen-Image 3D causal VAE encoding, Qwen3-0.6B + 6-layer LLMAdapter text encoding, Canary null-space (`U0`) protection, checkpointed DiT backpropagation, closed-form Woodbury / Reduced-Rank Ridge solving, and ComfyUI-compatible BF16 Safetensors LoRA export (`280` pairs / `840` tensors).
+Give it your images, captions, and base Anima models—it handles image resizing, text encoding, training, and exports a standard **ComfyUI-compatible `.safetensors` LoRA** from a single compiled binary.
 
----
-
-## Key Features & Architecture
-
-### 1. Zero Runtime Overhead & Pure-Rust Stack
-- **Single binary + CUDA Toolkit**: Only direct Rust dependency is `image = "0.25"` (pure-Rust PNG/JPEG/WebP decoding and Lanczos3 resizing; `22` transitive crates total, all permissive licenses). No Python, PyTorch, libtorch, sentencepiece C++, or HuggingFace `tokenizers` native library required.
-- **Zero-copy streaming I/O** (`src/safetensors.rs`): Custom streaming Safetensors reader & atomic writer without full-file `mmap`/RAM spikes.
-- **Built-in Encoders & Tokenizers**:
-  - `src/vae.rs`: Wan2.1 / Qwen-Image 3D causal conv VAE encoder (`T = 1` still-image fast path).
-  - `src/tokenizer_qwen.rs` & `src/tokenizer_t5.rs`: Pure-Rust Qwen2.5/Qwen3 byte-level BPE and T5 SentencePiece Unigram tokenizers.
-  - `src/qwen3.rs` & `src/llm_adapter.rs`: Pure Rust + CUDA Qwen3-0.6B and 6-layer LLMAdapter.
-
-### 2. Zero-Quantization Training Pipeline
-All speedups preserve **bit-exact** or **CPU-`f64`-equivalent** numerical precision (BF16 base weights & activations, FP32 LoRA weights/gradients/optimizer states, FP64 linear algebra):
-- **Character Mode (`--mode character`)**:
-  - **Phase A (`src/phase_a.rs`)**: Attention-only checkpointed backpropagation (`AdamW`, FFN strictly frozen) with 3-bucket Canary Null-Space (`U0`) row-space projection (`src/canary.rs`) and velocity anchoring.
-  - **Phase B (`src/phase_b.rs`)**: Low-noise MLP refinement (`YunagiNorMuon` or `AdamW`), optionally warm-started from Woodbury, followed by Velocity Drift Ray Line Search (`src/line_search.rs`).
-- **Style Mode (`--mode style`)**:
-  - Closed-form $O(1)$-VRAM Woodbury / Reduced-Rank Ridge (RRR) solver (`src/woodbury.rs`) + Equal-Drift NNQP depth-block budget allocation (`src/depth_budget.rs`) + Velocity Drift Ray Line Search + optional refinement.
-- **Variance-Reduced Sampling (`src/timestep_sampler.rs`)**: `RayFlow` / `logit_normal` importance sampling and GPU counter-based `SplitMix64` Rectified Flow noise/target generation.
-
-### 3. Custom CUDA Kernels & Memory Engineering (`kernels/tsuki_cuda.cu`)
-- **Hand-written SM 8.0+ Tensor Core FlashAttention-2**: Forward and backward kernels with per-shape CUDA-Event autotuning (`TSUKI_FA2_BWD_MODE=auto`, comparing 2-kernel `b64`/`b128`/`b32q64` vs 1-kernel).
-- **Hardware-Adaptive VRAM Management (`src/dit/workspace.rs`, `src/vram.rs`)**:
-  - `--grad-ckpt <full|mlp|none|auto>` queries live free VRAM via `cudaMemGetInfo` (`dev.mem_info()`) minus `--vram-reserve-mb` (default `1536` MiB) so the same binary adapts cleanly across 8 GB (`RTX 4060`) and 22+ GB (`L4`) GPUs.
-  - 256-byte aligned static `VramArena` scratch allocator, capacity-reused `LoraHCache`, and VRAM-budgeted `MlpH1Cache` reuse allocations across aspect-ratio bucket switches (`cap_l`, `cap_ctx_len`) without `cudaFree`/`cudaMalloc` thrashing.
-- **Fused & Batched GPU Ops**:
-  - Fused base self-attention QKV GEMM (`TSUKI_BASE_QKV_FUSED=1`) and packed LoRA down-projections (`TSUKI_LORA_PACKED=1`).
-  - GPU `k_rf_noisy_splitmix64_bf16_f32` noise/target generation and multi-tensor batched kernels (`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`).
+- **Zero Python / PyTorch setup**: Only one direct Rust dependency (`image`), plus your local NVIDIA CUDA Toolkit.
+- **No quantization**: Full BF16 base weights/activations with FP32 LoRA weights/optimizers and FP64 linear algebra—built for zero quality loss.
+- **Adapts to your GPU**: Automatic activation checkpointing (`--grad-ckpt auto`) fits smoothly on 8 GB GPUs (e.g. RTX 4060) as well as 22+ GB GPUs (e.g. NVIDIA L4).
+- **Base-model preservation**: Uses Canary null-space (`U0`) protection and velocity-drift line search so the LoRA learns your subject or style without wrecking general generation quality.
 
 ---
 
-## Benchmarks (NVIDIA L4, `sm_89`, 22 GiB, 72W TDP)
+## Training Modes at a Glance
 
-Measured on Google Colab L4 (`--mode character --rank 32 --alpha 32 --phase-a-steps 260 --phase-a-grad-accum 2 --phase-b-refine-steps 45 --seed 2026 --grad-ckpt auto --profile`, 14 cached training samples, 32 canaries):
-
-| Version | Total Time | Peak VRAM | Final Canary Drift | Avg GPU Util | Avg SM Clock / Power | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| **v6** | `752.825 s` | `11,492 MiB` | `0.018786` | — | — | Baseline selective ckpt |
-| **v8** | `686.618 s` | `14,236 MiB` | `0.018604` | `95.7%` | `1183.5 MHz` / `70.6 W` | FullFat ckpt, fused base SA QKV, packed LoRA, `LoraHCache`, FA2 autotune |
-| **v9** | `689.886 s` | `16,028 MiB` | `0.018604` | **`98.2%`** | `1156.7 MHz` / **`71.5 W`** | + `MlpH1Cache` (Phase B `Gelu`: `84 → 56 calls/pass`, `-28.4%`), GPU `SplitMix64` RF, batched optimizer/repack, bucket cache reuse (`-7.38 s` host gap) |
-
-> [!NOTE]
-> In **v9**, reducing host/launch gaps drove GPU utilization from `95.7%` to **`98.2%`**, pushing average power draw up to `71.5 W` against the L4's **72 W TDP cap** and lowering average SM clock by `2.26%` (`1183.5 → 1156.7 MHz`), while preserving `final_canary_drift = 0.018604` identically. At `98.2%` utilization on L4, the remaining compute bottlenecks are **`BaseGemm` (~43.5%)** and **`Fa2Bwd` (~31.0%)**.
+| Mode | Best For | How It Works (In Plain Terms) |
+|---|---|---|
+| `--mode character` | Characters, outfits, specific subjects | Trains Attention layers with backpropagation while preserving base behaviors via `U0` null-space projection, then refines MLP layers on low-noise timesteps. |
+| `--mode style` | Art styles, lighting, color palettes, aesthetics | Uses a fast closed-form Woodbury / Reduced-Rank Ridge solver across depth groups + velocity-drift line search (with optional refinement). |
 
 ---
 
-## Requirements & Build
+## Requirements & What You Need
 
-### Prerequisites
-- **NVIDIA GPU**: Compute capability **>= SM 8.0** (Ampere / Ada / Hopper / Blackwell — required by FlashAttention-2 `mma.sync` / `cp.async`).
-- **CUDA Toolkit**: `nvcc`, `cudart`, `cublas`, `cublasLt` (tested with CUDA 13.0 on Linux and CUDA Toolkit on Windows).
-- **Rust Toolchain**: Stable Rust (2021 edition).
-- **Windows Host Compiler**: MSVC Build Tools (VS 2022 / VS 18 `cl.exe` + `lib.exe` + Windows 10 SDK; auto-detected by `build.rs`).
+### System Requirements
+- **GPU**: NVIDIA GPU with compute capability **>= SM 8.0** (RTX 30xx / 40xx / 50xx, L4, A100, H100 — required for FlashAttention-2 Tensor Core kernels).
+- **CUDA Toolkit**: `nvcc`, `cudart`, `cublas`, and `cublasLt` (tested with CUDA 13.0 on Linux and CUDA Toolkit on Windows).
+- **Rust**: Stable Rust toolchain (2021 edition).
+- **Windows only**: Visual Studio / MSVC Build Tools (`cl.exe`, `lib.exe`, and Windows 10 SDK; auto-detected by `build.rs`).
 
-### Build
+### Model & Tokenizer Files (Bring Your Own)
+No model weights are bundled in this repository. Prepare the following files locally:
+1. **Anima 2B DiT** (`.safetensors`)
+2. **Wan2.1 / Qwen-Image VAE** (`.safetensors`)
+3. **Qwen3-0.6B text encoder** (`.safetensors`)
+4. **Qwen tokenizer directory** containing `vocab.json` and `merges.txt`
+5. **T5 tokenizer file** (`tokenizer.json`, HuggingFace Tokenizers format)
+
+---
+
+## Quick Start
+
+### Step 1: Clone & Build
+
 ```bash
-# Target a specific GPU architecture (e.g., sm_89 for RTX 4060 / L4, sm_86 for RTX 3090, sm_80 for A100)
+git clone https://github.com/nyanmi-1828/Tsuki_anima_lora_factory_rs.git
+cd Tsuki_anima_lora_factory_rs
+```
+
+Pick the `TSUKI_CUDA_ARCH` matching your GPU (if omitted, `build.rs` builds `sm_80,sm_86,sm_89` on `x86_64`, or `sm_121` on `aarch64`):
+
+| GPU | `TSUKI_CUDA_ARCH` |
+|---|---|
+| A100 | `sm_80` |
+| RTX 3060 / 3080 / 3090 | `sm_86` |
+| RTX 4060 / 4070 / 4090 / NVIDIA L4 | `sm_89` |
+
+```bash
 TSUKI_CUDA_ARCH=sm_89 cargo build --release
 ```
-- If `TSUKI_CUDA_ARCH` is unset, `build.rs` defaults to `sm_80,sm_86,sm_89` on `x86_64` and `sm_121` on `aarch64`.
 
-Verify GPU detection and kernels:
+Sanity-check your GPU and CUDA kernels:
+
 ```bash
 ./target/release/tsuki-anima-rs probe
 ./target/release/tsuki-anima-rs selftest
 ```
 
----
+### Step 2: Prepare Your Dataset Folder
 
-## CLI Usage
+Put your training images (`.png`, `.jpg`, `.jpeg`, `.webp`) and matching `.txt` caption files in one folder with identical filenames:
 
-### Subcommands
-- `probe` — Inspect CUDA device, SM count, BF16/FP8 support, and VRAM.
-- `selftest` — Run built-in CUDA kernel, cuBLAS/cuBLASLt GEMM, BF16 cast, Safetensors, and NaN checks.
-- `inspect` — Inspect tensor names, dtypes, and shapes in a `.safetensors` file.
-- `precompute` — Encode dataset images (VAE) and captions (Qwen3 + LLMAdapter) into cached `.safetensors` shards (plus optional canary set).
-- `train` — Train an Anima DiT LoRA (`--mode style|character`) and export ComfyUI-compatible `.safetensors`.
-- `encode-text` / `encode-image` / `dit-forward` / `dit-gradcheck` / `m32-parity` — Standalone diagnostic & parity subcommands.
+```text
+dataset_raw/
+├── sample_01.png
+├── sample_01.txt
+├── sample_02.jpg
+├── sample_02.txt
+└── ...
+```
 
-### Example Workflow
+### Step 3: Precompute Dataset & Canary Caches
+
+This step encodes your images (VAE) and captions (Qwen3 + LLMAdapter) once into fast `.safetensors` caches, and also builds the Canary set used to guard against base-model drift:
+
 ```bash
-# 1. Precompute dataset & canary latents/embeddings
 ./target/release/tsuki-anima-rs precompute \
   --images-dir ./dataset_raw \
   --out-dir ./dataset_cache \
@@ -97,14 +94,19 @@ Verify GPU detection and kernels:
   --qwen3 ./models/qwen3.safetensors \
   --dit ./models/anima_dit.safetensors \
   --qwen-tok-dir ./tokenizers/qwen \
-  --t5-tok ./tokenizers/t5/spiece.model
+  --t5-tok ./tokenizers/t5/tokenizer.json
+```
 
-# 2. Train character LoRA with adaptive activation checkpointing
+### Step 4: Train Your LoRA
+
+**Character training example:**
+
+```bash
 ./target/release/tsuki-anima-rs train \
   --dit ./models/anima_dit.safetensors \
   --cache-dir ./dataset_cache \
   --canary-dir ./canary_cache \
-  --out ./out/my_anima_lora.safetensors \
+  --out ./out/my_character_lora.safetensors \
   --report-json ./out/train_report.json \
   --mode character \
   --rank 32 --alpha 32 \
@@ -112,9 +114,93 @@ Verify GPU detection and kernels:
   --phase-b-refine-steps 45 \
   --grad-ckpt auto --vram-reserve-mb 1536
 ```
-Run `tsuki-anima-rs train --help` or `tsuki-anima-rs precompute --help` for full flag details.
 
-### Environment Variables
+**Style training example:**
+
+```bash
+./target/release/tsuki-anima-rs train \
+  --dit ./models/anima_dit.safetensors \
+  --cache-dir ./dataset_cache \
+  --canary-dir ./canary_cache \
+  --out ./out/my_style_lora.safetensors \
+  --report-json ./out/train_report.json \
+  --mode style \
+  --rank 32 --alpha 32 \
+  --grad-ckpt auto --vram-reserve-mb 1536
+```
+
+### Step 5: Use in ComfyUI
+
+Copy `./out/my_character_lora.safetensors` (`280` LoRA pairs / `840` BF16 tensors) into your ComfyUI `models/loras/` folder and load it with a standard LoRA loader node.
+
+---
+
+## VRAM Control & `v0.1.0` Measured Performance
+
+### Fitting Different GPU Sizes
+- `--grad-ckpt auto` (recommended) queries live free VRAM via `cudaMemGetInfo` minus `--vram-reserve-mb` (default `1536` MiB) and allocates activation caches up to what safely fits.
+- You can also set `--grad-ckpt full` (minimum VRAM), `mlp` (MLP-only cache), or `none` (cache all 28 blocks), and cap cached blocks with `--grad-ckpt-keep-blocks <N>`.
+
+### `v0.1.0` Benchmark (NVIDIA L4, `sm_89`, 22 GiB, 72W TDP)
+Measured on `--mode character` (`rank=32`, `alpha=32`, `260` Phase A steps × `grad_accum=2`, `45` Phase B refine steps, `14` cached training samples, `32` canaries, `--grad-ckpt auto`):
+
+| Metric | `v0.1.0` Measured Result |
+|---|---:|
+| **Total wall-clock time** | `689.886 s` (~11.5 min) |
+| **Peak VRAM** | `16,028 MiB` |
+| **Final canary drift** | `0.018604` |
+| **Average GPU utilization** | `98.2%` |
+| **Average power / SM clock** | `71.5 W` (72W TDP cap) / `1156.7 MHz` |
+
+---
+
+## Technical Details (For Developers)
+
+<details>
+<summary>Architecture & Training Algorithms</summary>
+
+- **Target Model**: Anima 2B DiT (`28` blocks, `DIT_DIM=2048`, `DIT_MLP_DIM=8192`, `16` heads, `DIT_CTX_DIM=1024`), exporting `280` LoRA pairs (`28 × 10` linear targets: Self Q/K/V/Out, Cross Q/K/V/Out, MLP FC1/FC2) = `840` ComfyUI BF16 Safetensors tensors.
+- **Module Layout (`src/`)**:
+  - `src/safetensors.rs`: Zero-copy-friendly streaming Safetensors reader and atomic writer.
+  - `src/vae.rs`: Wan2.1 / Qwen-Image 3D causal conv VAE encoder (`T = 1` still-image fast path).
+  - `src/tokenizer_qwen.rs` & `src/tokenizer_t5.rs`: Pure-Rust Qwen2.5/Qwen3 byte-level BPE (`vocab.json` + `merges.txt`) and T5 SentencePiece Unigram (`tokenizer.json`) tokenizers.
+  - `src/qwen3.rs` & `src/llm_adapter.rs`: Pure Rust + CUDA Qwen3-0.6B and 6-layer LLMAdapter.
+  - `src/dit/` (`mod.rs`, `lora_ops.rs`, `workspace.rs`, `tests.rs`): 28-block Anima DiT forward & checkpointed backward engine.
+  - `src/canary.rs`: 3-bucket Canary Null-Space (`U0`) subspace extraction and combination in FP64.
+  - `src/phase_a.rs` & `src/phase_b.rs`: Attention-only checkpointed training (`AdamW` / `YunagiNorMuon` with `U0` row-space projection) and low-noise MLP refinement.
+  - `src/woodbury.rs`, `src/depth_budget.rs`, `src/line_search.rs`: $O(1)$-VRAM Woodbury / Reduced-Rank Ridge solver, Equal-Drift NNQP depth-block budget allocator, and Velocity Drift Ray Line Search.
+  - `src/timestep_sampler.rs`: `RayFlow` / `logit_normal` variance-reduced timestep sampling and deterministic counter-based `SplitMix64`.
+  - `src/vram.rs`: RAII GPU buffers (`GpuBuf`) and 256-byte aligned static `VramArena`.
+
+</details>
+
+<details>
+<summary>Custom CUDA Kernels & Memory/Speed Engineering (kernels/tsuki_cuda.cu)</summary>
+
+- **SM 8.0+ Tensor Core FlashAttention-2**: Hand-written forward & backward kernels with per-shape CUDA-Event autotuning (`TSUKI_FA2_BWD_MODE=auto`), selecting between deterministic 2-kernel (`b64` / `b128` / `b32q64`) and 1-kernel variants.
+- **Bucket-Reuse Activation & LoRA Caches**: `LoraHCache` and VRAM-budgeted `MlpH1Cache` allocate at workspace capacity (`cap_l`, `cap_ctx_len`) so aspect-ratio bucket switches reuse VRAM without `cudaFree`/`cudaMalloc` thrashing.
+- **Fused & Batched GPU Kernels**:
+  - Fused base self-attention QKV GEMM (`TSUKI_BASE_QKV_FUSED=1`) and packed LoRA down-projections (`TSUKI_LORA_PACKED=1`).
+  - Counter-based GPU Rectified Flow noise/target generator (`k_rf_noisy_splitmix64_bf16_f32`).
+  - Multi-tensor batched optimizer & repack kernels (`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`).
+- **L4 Compute Profile (`--profile`)**: At `98.2%` GPU utilization (`71.5 W / 72 W` TDP), Phase A GPU time is dominated by `BaseGemm` (`43.5%`) and `Fa2Bwd` (`31.0%`), followed by `Fa2Fwd` (`9.2%`) and `LoraGemm` (`6.4%`).
+
+</details>
+
+<details>
+<summary>CLI Subcommands & Environment Variables</summary>
+
+**Subcommands:**
+- `probe` — Inspect CUDA device, SM count, BF16/FP8 support, and VRAM.
+- `selftest` — Run built-in CUDA kernel, cuBLAS/cuBLASLt GEMM, BF16 cast, Safetensors, and NaN checks.
+- `inspect` — Inspect tensor names, dtypes, and shapes in a `.safetensors` file.
+- `precompute` — Encode dataset images and captions (plus optional canary set) into `.safetensors` caches.
+- `train` — Train an Anima DiT LoRA (`--mode style|character`) and export ComfyUI `.safetensors`.
+- `encode-text` / `encode-image` / `dit-forward` / `dit-gradcheck` / `m32-parity` — Standalone diagnostic & parity subcommands.
+
+Run `tsuki-anima-rs train --help` or `tsuki-anima-rs precompute --help` for full options.
+
+**Environment Variables:**
 
 | Variable | Default | Description |
 |---|---|---|
@@ -127,29 +213,42 @@ Run `tsuki-anima-rs train --help` or `tsuki-anima-rs precompute --help` for full
 | `TSUKI_FA2_BWD_MODE` | `auto` | FA2 backward dispatch: `auto`, `1kernel`, `2kernel` / `b64`, `b128`, `b32q64`, `b64_b128`, `b128_b64`, `b32q64_b128`. |
 | `TSUKI_GEMM_BACKEND` | `cublas` | GEMM backend (`cublas`, `lt` / `lt_autotune`, `lt_heuristic`). |
 | `TSUKI_PROFILE` | `0` | Enable CUDA Event profiler (`1`/`true`, also enabled by `--profile`). |
-| `TSUKI_CUDA_SYNC` | `0` | Synchronize after every CUDA call for kernel debugging (`1`/`true`). |
+| `TSUKI_CUDA_SYNC` | `0` | Synchronize after every CUDA call for debugging (`1`/`true`). |
 
----
+</details>
 
-## Testing & Memory Safety
+<details>
+<summary>Running Unit Tests & compute-sanitizer</summary>
 
 ```bash
-# Run release unit test suite (tested on sm_89: 87 passed, 0 failed, 2 ignored)
+# Run full release unit test suite (verified on sm_89: 87 passed, 0 failed, 2 ignored)
 TSUKI_CUDA_ARCH=sm_89 cargo test --release
 
-# Run compute-sanitizer memcheck against the lib unit-test binary (NOT the bin executable)
+# Run compute-sanitizer memcheck against the lib unittest binary (NOT the bin executable)
 compute-sanitizer --tool memcheck target/release/deps/tsuki_anima_rs-<lib_hash>.exe \
   dit::tests::test_h_caches_reuse_vram_across_bucket_reconfigure --exact --nocapture
 ```
-> [!TIP]
-> `Cargo.toml` defines both `[lib] tsuki_anima_rs` and `[[bin]] tsuki-anima-rs`. When running `compute-sanitizer`, pass the `Running unittests src/lib.rs (...)` binary path printed by `cargo test`, not the `src/main.rs` binary (which contains 0 tests).
+> `Cargo.toml` builds both `[lib] tsuki_anima_rs` and `[[bin]] tsuki-anima-rs`. Always pass the `Running unittests src/lib.rs (...)` binary path printed by `cargo test` to `compute-sanitizer`, not the `src/main.rs` binary (which has 0 tests).
+
+</details>
+
+---
+
+## Acknowledgements & References
+
+This project was heavily inspired by the following repositories by [raspy135](https://github.com/raspy135):
+
+- **[raspy135/Tsuki](https://github.com/raspy135/Tsuki)** — Inspiration for the $O(1)$-VRAM continual learning concepts adapted here for Anima DiT LoRA training (Canary Null-Space `U0` projection, closed-form Woodbury / Reduced-Rank Ridge solving, depth-block budget allocation, and velocity-drift line search).
+- **[raspy135/Yunagi](https://github.com/raspy135/Yunagi)** (MIT) — Inspiration for the `YunagiNorMuon` optimizer design (Damped Spectral Orthogonalization, NorMuon, Cautious Weight Decay) and consumer-GPU memory-efficient pure-Rust/CUDA training architecture.
+
+`tsuki-anima-rs` is an independent clean-room Rust + CUDA implementation tailored specifically for Anima 2B DiT and ComfyUI LoRA workflows (no source code is copied from `raspy135/Tsuki`).
 
 ---
 
 ## License & Third-Party Notices
 
-- **Project License**: Licensed under the **MIT License** — see [LICENSE](LICENSE).
-- **Rust Crates**: All 22 crates in `Cargo.lock` (direct dependency `image 0.25` and its pure-Rust transitive dependencies) use permissive licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`). Zero copyleft dependencies.
-- **NVIDIA CUDA Toolkit**: This repository contains original CUDA C++ kernel source (`kernels/tsuki_cuda.cu`) and dynamically links against `cudart`, `cublas`, and `cublasLt` provided by the user's local NVIDIA CUDA Toolkit installation. No NVIDIA SDK binaries or headers are redistributed; users are responsible for complying with the NVIDIA CUDA Toolkit EULA.
-- **Model Weights & Tokenizers**: No model weights or tokenizer files are included in this repository. Users must supply their own Anima DiT, Qwen3, Wan2.1 VAE, and tokenizer files in accordance with their respective upstream licenses.
-- **Compatibility**: Independent clean-room Rust/CUDA implementation compatible with ComfyUI Anima LoRA Safetensors conventions.
+- **Project License**: Licensed under the **MIT License** ([LICENSE](LICENSE)).
+- **Rust Dependencies**: All `22` crates in `Cargo.lock` (direct dependency `image 0.25` and its pure-Rust transitive dependencies) use permissive licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `Zlib`, `0BSD`, `Unlicense`). Zero copyleft dependencies.
+- **NVIDIA CUDA Toolkit**: Uses original CUDA C++ kernel source (`kernels/tsuki_cuda.cu`) and dynamically links against `cudart`, `cublas`, and `cublasLt` on the user's system. No NVIDIA binaries or headers are redistributed; users must comply with the NVIDIA CUDA Toolkit EULA.
+- **Model Weights & Tokenizers**: Not included. Users supply their own weights and tokenizers under their respective upstream licenses.
+- **Compatibility**: Clean-room Rust/CUDA implementation compatible with ComfyUI Anima LoRA Safetensors conventions.
