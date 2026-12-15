@@ -1,0 +1,26 @@
+[package]
+name = "tsuki-anima-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+readme = "README.md"
+description = "Pure Rust + CUDA Anima DiT LoRA training engine (zero C/Python runtime dependencies)"
+keywords = ["cuda", "lora", "dit", "rust", "diffusion"]
+categories = ["science", "command-line-utilities"]
+
+[lib]
+name = "tsuki_anima_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tsuki-anima-rs"
+path = "src/main.rs"
+
+[dependencies]
+# Pure Rust image decoding + Lanczos3 resizing (zero C dependencies)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

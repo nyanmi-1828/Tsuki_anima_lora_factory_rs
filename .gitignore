@@ -1,0 +1,10 @@
+/target/
+HANDOFF.md
+NUL
+*.safetensors
+*.log
+*.tar.gz
+*.tmp
+scratch/
+.DS_Store
+Thumbs.db
