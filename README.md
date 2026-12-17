@@ -1,6 +1,6 @@
 [English](README.md) | [日本語](README.ja.md)
 
-# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.1.0`
+# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.2.0`
 
 A standalone, fast, **pure Rust + CUDA** LoRA trainer for **Anima 2B DiT** that runs **without Python, PyTorch, or virtual environments**, and **without quantization**.
 
@@ -135,22 +135,22 @@ Copy `./out/my_character_lora.safetensors` (`280` LoRA pairs / `840` BF16 tensor
 
 ---
 
-## VRAM Control & `v0.1.0` Measured Performance
+## VRAM Control & `v0.2.0` Measured Performance
 
 ### Fitting Different GPU Sizes
 - `--grad-ckpt auto` (recommended) queries live free VRAM via `cudaMemGetInfo` minus `--vram-reserve-mb` (default `1536` MiB) and allocates activation caches up to what safely fits.
 - You can also set `--grad-ckpt full` (minimum VRAM), `mlp` (MLP-only cache), or `none` (cache all 28 blocks), and cap cached blocks with `--grad-ckpt-keep-blocks <N>`.
 
-### `v0.1.0` Benchmark (NVIDIA L4, `sm_89`, 22 GiB, 72W TDP)
+### `v0.2.0` Benchmark (NVIDIA L4, `sm_89`, 22 GiB, 72W TDP)
 Measured on `--mode character` (`rank=32`, `alpha=32`, `260` Phase A steps × `grad_accum=2`, `45` Phase B refine steps, `14` cached training samples, `32` canaries, `--grad-ckpt auto`):
 
-| Metric | `v0.1.0` Measured Result |
-|---|---:|
-| **Total wall-clock time** | `689.886 s` (~11.5 min) |
-| **Peak VRAM** | `16,028 MiB` |
-| **Final canary drift** | `0.018604` |
-| **Average GPU utilization** | `98.2%` |
-| **Average power / SM clock** | `71.5 W` (72W TDP cap) / `1156.7 MHz` |
+| Metric | `v0.1.0` Result | `v0.2.0` Measured Result |
+|---|---:|---:|
+| **Total wall-clock time** | `689.886 s` (~11.5 min) | **`660.690 s`** (~11.0 min, **-29.2 s**) |
+| **Peak VRAM** | `16,028 MiB` | `16,030 MiB` |
+| **Final canary drift** | `0.018604` | `0.019182` |
+| **Average GPU utilization** | `98.2%` | `96.8%` |
+| **Average power / SM clock** | `71.5 W` / `1156.7 MHz` | `70.4 W` (72W TDP cap) / `1223.4 MHz` |
 
 ---
 
@@ -177,13 +177,14 @@ Measured on `--mode character` (`rank=32`, `alpha=32`, `260` Phase A steps × `g
 <details>
 <summary>Custom CUDA Kernels & Memory/Speed Engineering (kernels/tsuki_cuda.cu)</summary>
 
-- **SM 8.0+ Tensor Core FlashAttention-2**: Hand-written forward & backward kernels with per-shape CUDA-Event autotuning (`TSUKI_FA2_BWD_MODE=auto`), selecting between deterministic 2-kernel (`b64` / `b128` / `b32q64`) and 1-kernel variants.
+- **SM 8.0+ Tensor Core FlashAttention-2**: Hand-written forward (`b64` / `b128` via `TSUKI_FA2_FWD_MODE=auto`) & backward kernels with per-shape CUDA-Event autotuning (`TSUKI_FA2_BWD_MODE=auto`), selecting among true 5-GEMM register-fused 1-kernel (`1k_b64q32`, `1k_b128q32`, `1k_b64q64`) and deterministic 2-kernel (`b64`, `b128`, `b32q64`) variants.
 - **Bucket-Reuse Activation & LoRA Caches**: `LoraHCache` and VRAM-budgeted `MlpH1Cache` allocate at workspace capacity (`cap_l`, `cap_ctx_len`) so aspect-ratio bucket switches reuse VRAM without `cudaFree`/`cudaMalloc` thrashing.
 - **Fused & Batched GPU Kernels**:
   - Fused base self-attention QKV GEMM (`TSUKI_BASE_QKV_FUSED=1`) and packed LoRA down-projections (`TSUKI_LORA_PACKED=1`).
+  - 1-pass fused LoRA backward `dB = dy^T @ h` & `dH = dy @ B` with `split-N` 2D grid + per-shape CUDA-Event autotune (`TSUKI_LORA_FUSED_BWD=auto`, automatically disabled under `TSUKI_FA2_BWD_MODE=det`).
   - Counter-based GPU Rectified Flow noise/target generator (`k_rf_noisy_splitmix64_bf16_f32`).
   - Multi-tensor batched optimizer & repack kernels (`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`).
-- **L4 Compute Profile (`--profile`)**: At `98.2%` GPU utilization (`71.5 W / 72 W` TDP), Phase A GPU time is dominated by `BaseGemm` (`43.5%`) and `Fa2Bwd` (`31.0%`), followed by `Fa2Fwd` (`9.2%`) and `LoraGemm` (`6.4%`).
+- **L4 Compute Profile (`--profile`)**: At `96.8%` GPU utilization (`70.4 W / 72 W` TDP), Phase A GPU time (`941.11 ms/pass`) is `BaseGemm` (`43.7%`) and `Fa2Bwd` (`29.4%`), followed by `Fa2Fwd` (`9.9%`) and `LoraGemm` (`6.5%`, Phase B `11.7%`).
 
 </details>
 
@@ -210,7 +211,9 @@ Run `tsuki-anima-rs train --help` or `tsuki-anima-rs precompute --help` for full
 | `TSUKI_LORA_H_CACHE` | `1` (`true`) | Cache LoRA intermediate activations `h` across fwd/bwd. |
 | `TSUKI_MLP_H1_CACHE` | `1` (`true`) | Cache `gelu(z1)` (`h1`) in Phase B within free VRAM budget. |
 | `TSUKI_FULL_CACHE_SLIM` | `0` (`false`) | Keep `FullFat` caches (`0`) vs slim caches (`1`) under `--grad-ckpt auto`. |
-| `TSUKI_FA2_BWD_MODE` | `auto` | FA2 backward dispatch: `auto`, `1kernel`, `2kernel` / `b64`, `b128`, `b32q64`, `b64_b128`, `b128_b64`, `b32q64_b128`. |
+| `TSUKI_FA2_FWD_MODE` | `auto` | FA2 forward dispatch: `auto`, `b64`, `b128`. |
+| `TSUKI_FA2_BWD_MODE` | `auto` | FA2 backward dispatch: `auto`, `1kernel` / `1k_b64q32` / `1k_b128q32`, `2kernel` / `det` / `b64`, `b128`, `b32q64`, `b64_b128`, `b128_b64`, `b32q64_b128`. |
+| `TSUKI_LORA_FUSED_BWD` | `auto` | 1-pass LoRA backward `dB + dH`: `auto`, `off`/`cublas`, `split1`..`split16` (auto-disabled under `TSUKI_FA2_BWD_MODE=det`). |
 | `TSUKI_GEMM_BACKEND` | `cublas` | GEMM backend (`cublas`, `lt` / `lt_autotune`, `lt_heuristic`). |
 | `TSUKI_PROFILE` | `0` | Enable CUDA Event profiler (`1`/`true`, also enabled by `--profile`). |
 | `TSUKI_CUDA_SYNC` | `0` | Synchronize after every CUDA call for debugging (`1`/`true`). |
@@ -221,7 +224,7 @@ Run `tsuki-anima-rs train --help` or `tsuki-anima-rs precompute --help` for full
 <summary>Running Unit Tests & compute-sanitizer</summary>
 
 ```bash
-# Run full release unit test suite (verified on sm_89: 87 passed, 0 failed, 2 ignored)
+# Run full release unit test suite (verified on sm_89: 95 passed, 0 failed, 3 ignored)
 TSUKI_CUDA_ARCH=sm_89 cargo test --release
 
 # Run compute-sanitizer memcheck against the lib unittest binary (NOT the bin executable)

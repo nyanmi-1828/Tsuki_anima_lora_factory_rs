@@ -564,6 +564,25 @@ fn dit_sdpa_flash_bf16(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fa2FwdMode {
+    Auto,
+    ForceB64,
+    ForceB128,
+}
+
+fn fa2_fwd_mode() -> Fa2FwdMode {
+    static MODE: std::sync::OnceLock<Fa2FwdMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TSUKI_FA2_FWD_MODE") {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "b64" | "64" => Fa2FwdMode::ForceB64,
+            "b128" | "128" => Fa2FwdMode::ForceB128,
+            _ => Fa2FwdMode::Auto,
+        },
+        Err(_) => Fa2FwdMode::Auto,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn dit_sdpa_flash_bf16_strided_raw(
     dev: &CudaDevice,
@@ -578,9 +597,44 @@ unsafe fn dit_sdpa_flash_bf16_strided_raw(
     k_row_stride: i64,
     v_row_stride: i64,
 ) -> Result<(), String> {
-    let _prof = ProfileScope::enter(ProfileCat::Fa2Fwd);
     let scale = 1.0f32 / (DIT_HEAD_DIM as f32).sqrt();
-    if q_row_stride == 0 && k_row_stride == 0 && v_row_stride == 0 {
+    let variant: i32 = match fa2_fwd_mode() {
+        Fa2FwdMode::ForceB64 => 0,
+        Fa2FwdMode::ForceB128 => 1,
+        Fa2FwdMode::Auto => {
+            if lq < 256 || lk < 64 {
+                0
+            } else {
+                match dev.flash_attn_fwd_autotune_query(DIT_HEADS as i32, lq as i32, lk as i32)? {
+                    Some(2) => 1,
+                    Some(_) => 0,
+                    None => {
+                        let verbose = dev.profile_is_enabled()
+                            || std::env::var_os("TSUKI_FA2_FWD_VERBOSE").is_some()
+                            || std::env::var_os("TSUKI_FA2_BWD_VERBOSE").is_some();
+                        let sel = dev.flash_attn_fwd_autotune_select_strided(
+                            q_ptr,
+                            k_ptr,
+                            v_ptr,
+                            out_ptr,
+                            lse_ptr,
+                            DIT_HEADS as i32,
+                            lq as i32,
+                            lk as i32,
+                            scale,
+                            q_row_stride,
+                            k_row_stride,
+                            v_row_stride,
+                            verbose,
+                        )?;
+                        if sel == 2 { 1 } else { 0 }
+                    }
+                }
+            }
+        }
+    };
+    let _prof = ProfileScope::enter(ProfileCat::Fa2Fwd);
+    if variant == 0 && q_row_stride == 0 && k_row_stride == 0 && v_row_stride == 0 {
         dev.flash_attn_fwd_bf16_d128_raw(
             q_ptr,
             k_ptr,
@@ -593,7 +647,7 @@ unsafe fn dit_sdpa_flash_bf16_strided_raw(
             scale,
         )
     } else {
-        dev.flash_attn_fwd_strided_bf16_d128_raw(
+        dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
             q_ptr,
             k_ptr,
             v_ptr,
@@ -606,6 +660,7 @@ unsafe fn dit_sdpa_flash_bf16_strided_raw(
             q_row_stride,
             k_row_stride,
             v_row_stride,
+            variant,
         )
     }
 }
@@ -638,15 +693,17 @@ pub use workspace::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fa2BwdMode {
     Auto,
-    Force1Kernel,
-    Force2Kernel(i32, i32), // (dkv_variant: 0=b64,1=b128,2=b32q64; dq_variant: 0=b64,1=b128)
+    Force1Kernel(i32),        // 0=b64q64, 1=b64q32, 2=b128q32
+    Force2Kernel(i32, i32),   // (dkv_variant: 0=b64,1=b128,2=b32q64; dq_variant: 0=b64,1=b128)
 }
 
 fn fa2_bwd_mode() -> Fa2BwdMode {
     static MODE: std::sync::OnceLock<Fa2BwdMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("TSUKI_FA2_BWD_MODE") {
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "1kernel" | "1" | "fused" => Fa2BwdMode::Force1Kernel,
+            "1kernel" | "1" | "fused" | "1k_b64q64" | "b64q64" => Fa2BwdMode::Force1Kernel(0),
+            "1k_b64q32" | "b64q32" => Fa2BwdMode::Force1Kernel(1),
+            "1k_b128q32" | "b128q32" => Fa2BwdMode::Force1Kernel(2),
             "2kernel" | "2" | "det" | "deterministic" | "2kernel_b64" | "b64" => {
                 Fa2BwdMode::Force2Kernel(0, 0)
             }
@@ -690,7 +747,7 @@ unsafe fn dit_sdpa_backward_bf16_strided_raw(
     let mode_code: u8 = if d_k_ptr.is_null() || d_v_ptr.is_null() {
         match fa2_bwd_mode() {
             Fa2BwdMode::Force2Kernel(_, 1) => 6,
-            Fa2BwdMode::Force2Kernel(_, _) | Fa2BwdMode::Force1Kernel => 2,
+            Fa2BwdMode::Force2Kernel(_, _) | Fa2BwdMode::Force1Kernel(_) => 2,
             Fa2BwdMode::Auto => {
                 if seq_q >= 256 && seq_kv >= 64 {
                     match dev.flash_attn_bwd_autotune_query(
@@ -708,7 +765,11 @@ unsafe fn dit_sdpa_backward_bf16_strided_raw(
         }
     } else {
         match fa2_bwd_mode() {
-            Fa2BwdMode::Force1Kernel => 1,
+            Fa2BwdMode::Force1Kernel(v) => match v {
+                1 => 8,
+                2 => 9,
+                _ => 1,
+            },
             Fa2BwdMode::Force2Kernel(dkv, dq) => match (dkv, dq) {
                 (0, 0) => 2,
                 (1, 1) => 3,
@@ -763,10 +824,15 @@ unsafe fn dit_sdpa_backward_bf16_strided_raw(
     };
     let all_contig = v_row_stride == 0 && dq_row_stride == 0 && dk_row_stride == 0 && dv_row_stride == 0;
     match mode_code {
-        1 => {
+        1 | 8 | 9 => {
+            let var = match mode_code {
+                8 => 1,
+                9 => 2,
+                _ => 0,
+            };
             let dq_accum_f32 = sub.alloc_f32(seq_q * DIT_DIM)?;
             let _prof = ProfileScope::enter(ProfileCat::Fa2Bwd);
-            if all_contig {
+            if var == 0 && all_contig {
                 dev.flash_attn_bwd_1kernel_bf16_d128_raw(
                     q_ptr,
                     k_ptr,
@@ -785,7 +851,7 @@ unsafe fn dit_sdpa_backward_bf16_strided_raw(
                     scale,
                 )
             } else {
-                dev.flash_attn_bwd_1kernel_strided_bf16_d128_raw(
+                dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
                     q_ptr,
                     k_ptr,
                     v_ptr,
@@ -805,6 +871,7 @@ unsafe fn dit_sdpa_backward_bf16_strided_raw(
                     dq_row_stride,
                     dk_row_stride,
                     dv_row_stride,
+                    var,
                 )
             }
         }

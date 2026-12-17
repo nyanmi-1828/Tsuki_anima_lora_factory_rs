@@ -16,6 +16,9 @@ pub(super) static TEST_LORA_H_CACHE_OVERRIDE: std::sync::atomic::AtomicU8 =
 #[cfg(test)]
 pub(super) static TEST_BASE_QKV_FUSED_OVERRIDE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+pub(super) static TEST_LORA_FUSED_BWD_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
 
 #[inline]
 pub(super) fn base_qkv_fused_enabled() -> bool {
@@ -65,6 +68,159 @@ pub(super) fn lora_h_cache_enabled() -> bool {
             .map(|v| v.trim() != "0")
             .unwrap_or(true)
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoraFusedBwdMode {
+    Off,
+    Auto,
+    ForceSplit(i32),
+}
+
+#[inline]
+pub(super) fn lora_fused_bwd_mode() -> LoraFusedBwdMode {
+    #[cfg(test)]
+    match TEST_LORA_FUSED_BWD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return LoraFusedBwdMode::Off,
+        2 => return LoraFusedBwdMode::ForceSplit(1),
+        3 => return LoraFusedBwdMode::ForceSplit(4),
+        4 => return LoraFusedBwdMode::Auto,
+        _ => {}
+    }
+    static MODE: std::sync::OnceLock<LoraFusedBwdMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("TSUKI_LORA_FUSED_BWD") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" | "no" | "cublas" => LoraFusedBwdMode::Off,
+            "split1" => LoraFusedBwdMode::ForceSplit(1),
+            "split2" => LoraFusedBwdMode::ForceSplit(2),
+            "split4" => LoraFusedBwdMode::ForceSplit(4),
+            "split8" => LoraFusedBwdMode::ForceSplit(8),
+            "split16" => LoraFusedBwdMode::ForceSplit(16),
+            _ => LoraFusedBwdMode::Auto,
+        },
+        Err(_) => match std::env::var("TSUKI_FA2_BWD_MODE")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Ok("det" | "deterministic") => LoraFusedBwdMode::Off,
+            _ => LoraFusedBwdMode::Auto,
+        },
+    })
+}
+
+#[inline]
+#[allow(dead_code)]
+pub(super) fn lora_fused_bwd_enabled() -> bool {
+    !matches!(lora_fused_bwd_mode(), LoraFusedBwdMode::Off)
+}
+
+/// Computes `grad_up += grad_scale * dy^T @ h` and `dh = dy @ up`, using the 1-pass fused kernel when eligible.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn lora_bwd_grad_up_and_dh_strided(
+    dev: &CudaDevice,
+    dy: *const u16,
+    dy_ld: usize,
+    h: *const u16,
+    h_ld: usize,
+    up: *const u16,
+    grad_up: *mut f32,
+    dh: *mut u16,
+    dh_ld: usize,
+    rows: usize,
+    out_dim: usize,
+    rank: usize,
+    grad_scale: f32,
+) -> Result<(), String> {
+    let mode = lora_fused_bwd_mode();
+    let eligible = !matches!(mode, LoraFusedBwdMode::Off)
+        && rank == 32
+        && rows >= 64
+        && (out_dim % 64) == 0
+        && out_dim > 0
+        && (dy_ld & 7) == 0
+        && (h_ld & 7) == 0
+        && (dh_ld & 7) == 0
+        && ((dy as usize) & 15) == 0
+        && ((h as usize) & 15) == 0
+        && ((up as usize) & 15) == 0
+        && ((dh as usize) & 15) == 0
+        && (dh as *const u16) != dy
+        && (dh as *const u16) != h
+        && (dh as *const u16) != up;
+    if eligible {
+        let chosen_split = match mode {
+            LoraFusedBwdMode::ForceSplit(sp) => sp,
+            LoraFusedBwdMode::Auto => {
+                match dev.lora_bwd_autotune_query(rows as i32, out_dim as i32)? {
+                    Some(sel) => sel,
+                    None => {
+                        let verbose = dev.profile_is_enabled()
+                            || std::env::var_os("TSUKI_LORA_BWD_VERBOSE").is_some();
+                        dev.lora_bwd_autotune_select_strided(
+                            dy,
+                            dy_ld as i64,
+                            h,
+                            h_ld as i64,
+                            up,
+                            dh,
+                            dh_ld as i64,
+                            rows as i32,
+                            out_dim as i32,
+                            grad_scale,
+                            verbose,
+                        )?
+                    }
+                }
+            }
+            LoraFusedBwdMode::Off => -1,
+        };
+        if chosen_split > 0 {
+            return dev.lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided_raw(
+                dy,
+                dy_ld as i64,
+                h,
+                h_ld as i64,
+                up,
+                grad_up,
+                dh,
+                dh_ld as i64,
+                rows as i32,
+                out_dim as i32,
+                grad_scale,
+                chosen_split,
+            );
+        }
+    }
+    dev.gemm_bf16_f32out_strided_raw(
+        dy,
+        dy_ld as i32,
+        h,
+        h_ld as i32,
+        grad_up,
+        rank as i32,
+        out_dim as i32,
+        rank as i32,
+        rows as i32,
+        true,
+        false,
+        grad_scale,
+        1.0,
+    )?;
+    dev.gemm_bf16_strided_raw(
+        rows as i32,
+        rank as i32,
+        out_dim as i32,
+        dy,
+        dy_ld as i32,
+        false,
+        up,
+        rank as i32,
+        false,
+        dh,
+        dh_ld as i32,
+        1.0,
+        0.0,
+    )
 }
 
 /// Computes `y_bf16 = x_bf16 @ w_base^T` and adds scaled `outer` + sparse `overlay` adapters when active.
@@ -502,32 +658,21 @@ unsafe fn linear_lora_backward(
                 0.0,
             )?;
         }
-        // grad_up += grad_scale * dy^T @ h  [out_dim, rank] (FP32 accumulation)
-        dev.gemm_bf16_f32out_raw(
+        // grad_up += grad_scale * dy^T @ h [out_dim, rank] and dH = dy @ up [rows, rank]
+        lora_bwd_grad_up_and_dh_strided(
+            dev,
             dy_bf16,
+            out_dim,
             h_bf16_ptr,
-            lora.grad_up.as_f32_mut_ptr(),
-            out_dim as i32,
-            rank as i32,
-            rows as i32,
-            true,
-            false,
-            grad_scale,
-            1.0,
-        )?;
-
-        // dH = dy @ up  [rows, rank]
-        dev.gemm_bf16_raw(
-            rows as i32,
-            rank as i32,
-            out_dim as i32,
-            dy_bf16,
-            false,
+            rank,
             up_bf16_ptr,
-            false,
+            lora.grad_up.as_f32_mut_ptr(),
             d_dh_bf16.as_bf16_mut_ptr(),
-            1.0,
-            0.0,
+            rank,
+            rows,
+            out_dim,
+            rank,
+            grad_scale,
         )?;
         // grad_down += grad_scale * dH^T @ x  [rank, in_dim] (FP32 accumulation)
         dev.gemm_bf16_f32out_raw(
@@ -1083,35 +1228,20 @@ pub(super) unsafe fn bwd_sa_qkv_mode(
                             let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
                             let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
                             let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                            dev.gemm_bf16_f32out_strided_raw(
+                            lora_bwd_grad_up_and_dh_strided(
+                                dev,
                                 dy_ptrs[i],
-                                out_dim as i32,
+                                out_dim,
                                 h_qkv_ptr.add(i * r),
-                                (3 * r) as i32,
-                                grad_up_ptr,
-                                r as i32,
-                                out_dim as i32,
-                                r as i32,
-                                rows as i32,
-                                true,
-                                false,
-                                *grad_scale,
-                                1.0,
-                            )?;
-                            dev.gemm_bf16_strided_raw(
-                                rows as i32,
-                                r as i32,
-                                out_dim as i32,
-                                dy_ptrs[i],
-                                out_dim as i32,
-                                false,
+                                3 * r,
                                 up_bf16_ptr,
-                                r as i32,
-                                false,
+                                grad_up_ptr,
                                 d_dh_qkv.as_bf16_mut_ptr().add(i * r),
-                                (3 * r) as i32,
-                                1.0,
-                                0.0,
+                                3 * r,
+                                rows,
+                                out_dim,
+                                r,
+                                *grad_scale,
                             )?;
                         }
                         let d_grad_down_qkv = sub.alloc_f32(3 * r * in_dim)?;
@@ -1924,35 +2054,20 @@ pub(super) unsafe fn bwd_sa_qkv_fused_mode(
                             let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
                             let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
                             let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                            dev.gemm_bf16_f32out_strided_raw(
+                            lora_bwd_grad_up_and_dh_strided(
+                                dev,
                                 dy_qkv.add(i * out_dim),
-                                dy_ld,
+                                dy_ld as usize,
                                 h_qkv_ptr.add(i * r),
-                                (3 * r) as i32,
-                                grad_up_ptr,
-                                r as i32,
-                                out_dim as i32,
-                                r as i32,
-                                rows as i32,
-                                true,
-                                false,
-                                *grad_scale,
-                                1.0,
-                            )?;
-                            dev.gemm_bf16_strided_raw(
-                                rows as i32,
-                                r as i32,
-                                out_dim as i32,
-                                dy_qkv.add(i * out_dim),
-                                dy_ld,
-                                false,
+                                3 * r,
                                 up_bf16_ptr,
-                                r as i32,
-                                false,
+                                grad_up_ptr,
                                 d_dh_qkv.as_bf16_mut_ptr().add(i * r),
-                                (3 * r) as i32,
-                                1.0,
-                                0.0,
+                                3 * r,
+                                rows,
+                                out_dim,
+                                r,
+                                *grad_scale,
                             )?;
                         }
                         let d_grad_down_qkv = sub.alloc_f32(3 * r * in_dim)?;
@@ -2334,35 +2449,20 @@ pub(super) unsafe fn bwd_ca_kv_mode(
                         let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
                         let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
                         let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                        dev.gemm_bf16_f32out_strided_raw(
+                        lora_bwd_grad_up_and_dh_strided(
+                            dev,
                             dy_ptrs[i],
-                            out_dim as i32,
+                            out_dim,
                             h_kv_ptr.add(i * r),
-                            (2 * r) as i32,
-                            grad_up_ptr,
-                            r as i32,
-                            out_dim as i32,
-                            r as i32,
-                            rows as i32,
-                            true,
-                            false,
-                            *grad_scale,
-                            1.0,
-                        )?;
-                        dev.gemm_bf16_strided_raw(
-                            rows as i32,
-                            r as i32,
-                            out_dim as i32,
-                            dy_ptrs[i],
-                            out_dim as i32,
-                            false,
+                            2 * r,
                             up_bf16_ptr,
-                            r as i32,
-                            false,
+                            grad_up_ptr,
                             d_dh_kv.as_bf16_mut_ptr().add(i * r),
-                            (2 * r) as i32,
-                            1.0,
-                            0.0,
+                            2 * r,
+                            rows,
+                            out_dim,
+                            r,
+                            *grad_scale,
                         )?;
                     }
                     let d_grad_down_kv = sub.alloc_f32(2 * r * in_dim)?;

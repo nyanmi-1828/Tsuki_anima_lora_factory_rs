@@ -3308,11 +3308,11 @@ fn test_fa2_bwd_autotune_selects_and_matches_2kernel() {
                 true,
             )
             .unwrap();
-        assert!((1..=7).contains(&sel), "unexpected autotuned mode {sel}");
+        assert!((1..=9).contains(&sel), "unexpected autotuned mode {sel}");
 
         match sel {
-            1 => dev
-                .flash_attn_bwd_1kernel_bf16_d128_raw(
+            1 | 8 | 9 => dev
+                .flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
                     d_q.as_bf16_ptr(),
                     d_k.as_bf16_ptr(),
                     d_v.as_bf16_ptr(),
@@ -3328,6 +3328,15 @@ fn test_fa2_bwd_autotune_selects_and_matches_2kernel() {
                     sq as i32,
                     skv as i32,
                     scale,
+                    0,
+                    0,
+                    0,
+                    0,
+                    match sel {
+                        8 => 1,
+                        9 => 2,
+                        _ => 0,
+                    },
                 )
                 .unwrap(),
             3 => dev
@@ -3882,6 +3891,14 @@ fn test_fused_base_sa_qkv_matches_separate() {
 fn test_flash_attn_bwd_b128_matches_cpu_f64() {
     use crate::timestep_sampler::SplitMix64;
     let dev = CudaDevice::init(0).expect("cuda init");
+    let caps = dev.flash_attn_capability_flags().expect("fa capability flags");
+    if dev.info().sm_major >= 8 {
+        assert_ne!(
+            caps & CudaDevice::FA_CAP_BWD_2K_B128,
+            0,
+            "SM >= 8.0 must support FA2 2-kernel b128 (caps=0x{caps:x})"
+        );
+    }
     let hd = 128usize;
     let scale = 1.0f32 / (hd as f32).sqrt();
 
@@ -5090,4 +5107,1471 @@ fn test_h_caches_reuse_vram_across_bucket_reconfigure() {
     }
 }
 
+fn rel_l2_f32_vs_f64(a: &[f32], b: &[f64]) -> f64 {
+    let mut err_sq = 0.0f64;
+    let mut ref_sq = 0.0f64;
+    for (&av, &bv) in a.iter().zip(b.iter()) {
+        let d = (av as f64) - bv;
+        err_sq += d * d;
+        ref_sq += bv * bv;
+    }
+    err_sq.sqrt() / ref_sq.sqrt().max(1e-12)
+}
+
+fn cpu_fa2_fwd_bwd_f64(
+    q_bf16: &[Bf16],
+    k_bf16: &[Bf16],
+    v_bf16: &[Bf16],
+    do_bf16: &[Bf16],
+    nh: usize,
+    sq: usize,
+    skv: usize,
+    hd: usize,
+    scale: f32,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let mut out_ref = vec![0.0f64; sq * nh * hd];
+    let mut lse_ref = vec![0.0f64; nh * sq];
+    let mut dq_ref = vec![0.0f64; sq * nh * hd];
+    let mut dk_ref = vec![0.0f64; skv * nh * hd];
+    let mut dv_ref = vec![0.0f64; skv * nh * hd];
+    let idx = |row: usize, h: usize, d: usize| (row * nh + h) * hd + d;
+
+    for h in 0..nh {
+        let mut scores = vec![0.0f64; sq * skv];
+        let mut probs = vec![0.0f64; sq * skv];
+        let mut d_row = vec![0.0f64; sq];
+        for i in 0..sq {
+            let mut m = f64::NEG_INFINITY;
+            for j in 0..skv {
+                let mut acc = 0.0f64;
+                for d in 0..hd {
+                    acc += (q_bf16[idx(i, h, d)].to_f32() as f64) * (k_bf16[idx(j, h, d)].to_f32() as f64);
+                }
+                let s = acc * (scale as f64);
+                scores[i * skv + j] = s;
+                if s > m {
+                    m = s;
+                }
+            }
+            let mut sum = 0.0f64;
+            for j in 0..skv {
+                let e = (scores[i * skv + j] - m).exp();
+                probs[i * skv + j] = e;
+                sum += e;
+            }
+            lse_ref[h * sq + i] = m + sum.ln();
+            for j in 0..skv {
+                probs[i * skv + j] /= sum;
+            }
+            let mut dot = 0.0f64;
+            for d in 0..hd {
+                let mut o_val = 0.0f64;
+                for j in 0..skv {
+                    o_val += probs[i * skv + j] * (v_bf16[idx(j, h, d)].to_f32() as f64);
+                }
+                out_ref[idx(i, h, d)] = o_val;
+                dot += o_val * (do_bf16[idx(i, h, d)].to_f32() as f64);
+            }
+            d_row[i] = dot;
+        }
+        for i in 0..sq {
+            for j in 0..skv {
+                let p = probs[i * skv + j];
+                let mut dp = 0.0f64;
+                for d in 0..hd {
+                    dp += (do_bf16[idx(i, h, d)].to_f32() as f64) * (v_bf16[idx(j, h, d)].to_f32() as f64);
+                }
+                let ds = p * (dp - d_row[i]) * (scale as f64);
+                for d in 0..hd {
+                    let kv_d = k_bf16[idx(j, h, d)].to_f32() as f64;
+                    let q_d = q_bf16[idx(i, h, d)].to_f32() as f64;
+                    let do_d = do_bf16[idx(i, h, d)].to_f32() as f64;
+                    dq_ref[idx(i, h, d)] += ds * kv_d;
+                    dk_ref[idx(j, h, d)] += ds * q_d;
+                    dv_ref[idx(j, h, d)] += p * do_d;
+                }
+            }
+        }
+    }
+    (out_ref, lse_ref, dq_ref, dk_ref, dv_ref)
+}
+
+#[test]
+fn test_flash_attn_fwd_b128_matches_cpu_f64() {
+    use crate::timestep_sampler::SplitMix64;
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let caps = dev.flash_attn_capability_flags().expect("fa capability flags");
+    if dev.info().sm_major >= 8 {
+        assert_ne!(
+            caps & CudaDevice::FA_CAP_FWD_B128,
+            0,
+            "SM >= 8.0 must support FA2 fwd b128 (caps=0x{caps:x})"
+        );
+    }
+    let hd = 128usize;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    for (case_idx, (nh, sq, skv, strided)) in [
+        (2usize, 1usize, 1usize, false),
+        (2usize, 73usize, 101usize, false),
+        (2usize, 192usize, 192usize, false),
+        (4usize, 257usize, 137usize, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rng = SplitMix64::new(9100 + case_idx as u64);
+        let row_elems = nh * hd;
+        let q_bf16: Vec<Bf16> = (0..sq * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let k_bf16: Vec<Bf16> = (0..skv * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let v_bf16: Vec<Bf16> = (0..skv * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let dummy_do = vec![Bf16::ZERO; sq * row_elems];
+
+        let mut d_out = GpuBuf::alloc_bf16(sq * row_elems).unwrap();
+        let mut d_lse = GpuBuf::alloc_f32(nh * sq).unwrap();
+
+        if strided {
+            assert_eq!(sq, skv.max(sq));
+            let fused_stride = 3 * row_elems;
+            let mut packed = vec![Bf16::ZERO; sq.max(skv) * fused_stride];
+            for r in 0..sq {
+                packed[r * fused_stride..r * fused_stride + row_elems]
+                    .copy_from_slice(&q_bf16[r * row_elems..(r + 1) * row_elems]);
+            }
+            for r in 0..skv {
+                packed[r * fused_stride + row_elems..r * fused_stride + 2 * row_elems]
+                    .copy_from_slice(&k_bf16[r * row_elems..(r + 1) * row_elems]);
+                packed[r * fused_stride + 2 * row_elems..r * fused_stride + 3 * row_elems]
+                    .copy_from_slice(&v_bf16[r * row_elems..(r + 1) * row_elems]);
+            }
+            let mut d_packed = GpuBuf::alloc_bf16(packed.len()).unwrap();
+            d_packed.copy_from_bf16(&packed).unwrap();
+            unsafe {
+                let p = d_packed.as_bf16_ptr();
+                dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+                    p,
+                    p.add(row_elems),
+                    p.add(2 * row_elems),
+                    d_out.as_bf16_mut_ptr(),
+                    d_lse.as_f32_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                    fused_stride as i64,
+                    fused_stride as i64,
+                    fused_stride as i64,
+                    1,
+                )
+                .unwrap();
+            }
+        } else {
+            let mut d_q = GpuBuf::alloc_bf16(q_bf16.len()).unwrap();
+            let mut d_k = GpuBuf::alloc_bf16(k_bf16.len()).unwrap();
+            let mut d_v = GpuBuf::alloc_bf16(v_bf16.len()).unwrap();
+            d_q.copy_from_bf16(&q_bf16).unwrap();
+            d_k.copy_from_bf16(&k_bf16).unwrap();
+            d_v.copy_from_bf16(&v_bf16).unwrap();
+            unsafe {
+                dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(),
+                    d_k.as_bf16_ptr(),
+                    d_v.as_bf16_ptr(),
+                    d_out.as_bf16_mut_ptr(),
+                    d_lse.as_f32_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                    0,
+                    0,
+                    0,
+                    1,
+                )
+                .unwrap();
+            }
+        }
+
+        let out_gpu: Vec<f32> = d_out.copy_to_bf16(sq * row_elems).unwrap().into_iter().map(|x| x.to_f32()).collect();
+        let lse_gpu = d_lse.copy_to_f32(nh * sq).unwrap();
+        let (out_ref, lse_ref, _, _, _) = cpu_fa2_fwd_bwd_f64(&q_bf16, &k_bf16, &v_bf16, &dummy_do, nh, sq, skv, hd, scale);
+        let err_out = rel_l2_f32_vs_f64(&out_gpu, &out_ref);
+        let max_lse_err = lse_gpu
+            .iter()
+            .zip(lse_ref.iter())
+            .map(|(&a, &b)| ((a as f64) - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(err_out < 3e-3, "fwd b128 case {case_idx} err_out={err_out}");
+        assert!(max_lse_err < 2e-3, "fwd b128 case {case_idx} max_lse_err={max_lse_err}");
+    }
+}
+
+fn verify_fa2_bwd_1k_variant_matches_cpu_f64(variant: i32, seed_base: u64) {
+    use crate::timestep_sampler::SplitMix64;
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let hd = 128usize;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    for (case_idx, (nh, sq, skv, strided)) in [
+        (2usize, 1usize, 1usize, false),
+        (2usize, 31usize, 33usize, false),
+        (2usize, 73usize, 101usize, false),
+        (4usize, 192usize, 192usize, false),
+        (4usize, 257usize, 137usize, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rng = SplitMix64::new(seed_base + case_idx as u64);
+        let row_elems = nh * hd;
+        let q_bf16: Vec<Bf16> = (0..sq * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let k_bf16: Vec<Bf16> = (0..skv * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let v_bf16: Vec<Bf16> = (0..skv * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let do_bf16: Vec<Bf16> = (0..sq * row_elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.4)).collect();
+
+        let mut d_q = GpuBuf::alloc_bf16(q_bf16.len()).unwrap();
+        let mut d_k = GpuBuf::alloc_bf16(k_bf16.len()).unwrap();
+        let mut d_do = GpuBuf::alloc_bf16(do_bf16.len()).unwrap();
+        let mut d_out = GpuBuf::alloc_bf16(q_bf16.len()).unwrap();
+        let mut d_lse = GpuBuf::alloc_f32(nh * sq).unwrap();
+        let mut d_dot = GpuBuf::alloc_f32(nh * sq).unwrap();
+        let mut d_dq_acc = GpuBuf::alloc_f32(q_bf16.len()).unwrap();
+
+        d_q.copy_from_bf16(&q_bf16).unwrap();
+        d_k.copy_from_bf16(&k_bf16).unwrap();
+        d_do.copy_from_bf16(&do_bf16).unwrap();
+
+        let (dq_gpu, dk_gpu, dv_gpu) = if strided {
+            let v_stride = 2 * row_elems;
+            let mut v_padded = vec![Bf16::ZERO; skv * v_stride];
+            for r in 0..skv {
+                v_padded[r * v_stride..r * v_stride + row_elems]
+                    .copy_from_slice(&v_bf16[r * row_elems..(r + 1) * row_elems]);
+            }
+            let mut d_v_pad = GpuBuf::alloc_bf16(v_padded.len()).unwrap();
+            let mut d_dq_pad = GpuBuf::alloc_bf16(sq * v_stride).unwrap();
+            let mut d_dk_pad = GpuBuf::alloc_bf16(skv * v_stride).unwrap();
+            let mut d_dv_pad = GpuBuf::alloc_bf16(skv * v_stride).unwrap();
+            d_v_pad.copy_from_bf16(&v_padded).unwrap();
+            unsafe {
+                dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(),
+                    d_k.as_bf16_ptr(),
+                    d_v_pad.as_bf16_ptr(),
+                    d_out.as_bf16_mut_ptr(),
+                    d_lse.as_f32_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                    0,
+                    0,
+                    v_stride as i64,
+                    0,
+                )
+                .unwrap();
+                dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(),
+                    d_k.as_bf16_ptr(),
+                    d_v_pad.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(),
+                    d_do.as_bf16_ptr(),
+                    d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(),
+                    d_dq_acc.as_f32_mut_ptr(),
+                    d_dq_pad.as_bf16_mut_ptr(),
+                    d_dk_pad.as_bf16_mut_ptr(),
+                    d_dv_pad.as_bf16_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                    v_stride as i64,
+                    v_stride as i64,
+                    v_stride as i64,
+                    v_stride as i64,
+                    variant,
+                )
+                .unwrap();
+            }
+            let unpad = |buf: &GpuBuf, rows: usize| -> Vec<f32> {
+                let all = buf.copy_to_bf16(rows * v_stride).unwrap();
+                let mut out = Vec::with_capacity(rows * row_elems);
+                for r in 0..rows {
+                    for x in &all[r * v_stride..r * v_stride + row_elems] {
+                        out.push(x.to_f32());
+                    }
+                }
+                out
+            };
+            (unpad(&d_dq_pad, sq), unpad(&d_dk_pad, skv), unpad(&d_dv_pad, skv))
+        } else {
+            let mut d_v = GpuBuf::alloc_bf16(v_bf16.len()).unwrap();
+            let mut d_dq = GpuBuf::alloc_bf16(q_bf16.len()).unwrap();
+            let mut d_dk = GpuBuf::alloc_bf16(k_bf16.len()).unwrap();
+            let mut d_dv = GpuBuf::alloc_bf16(v_bf16.len()).unwrap();
+            d_v.copy_from_bf16(&v_bf16).unwrap();
+            unsafe {
+                dev.flash_attn_fwd_bf16_d128_raw(
+                    d_q.as_bf16_ptr(),
+                    d_k.as_bf16_ptr(),
+                    d_v.as_bf16_ptr(),
+                    d_out.as_bf16_mut_ptr(),
+                    d_lse.as_f32_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                )
+                .unwrap();
+                dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(),
+                    d_k.as_bf16_ptr(),
+                    d_v.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(),
+                    d_do.as_bf16_ptr(),
+                    d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(),
+                    d_dq_acc.as_f32_mut_ptr(),
+                    d_dq.as_bf16_mut_ptr(),
+                    d_dk.as_bf16_mut_ptr(),
+                    d_dv.as_bf16_mut_ptr(),
+                    nh as i32,
+                    sq as i32,
+                    skv as i32,
+                    scale,
+                    0,
+                    0,
+                    0,
+                    0,
+                    variant,
+                )
+                .unwrap();
+            }
+            (
+                d_dq.copy_to_bf16(q_bf16.len()).unwrap().into_iter().map(|x| x.to_f32()).collect(),
+                d_dk.copy_to_bf16(k_bf16.len()).unwrap().into_iter().map(|x| x.to_f32()).collect(),
+                d_dv.copy_to_bf16(v_bf16.len()).unwrap().into_iter().map(|x| x.to_f32()).collect(),
+            )
+        };
+
+        let (_, _, dq_ref, dk_ref, dv_ref) =
+            cpu_fa2_fwd_bwd_f64(&q_bf16, &k_bf16, &v_bf16, &do_bf16, nh, sq, skv, hd, scale);
+        if skv == 1 {
+            let abs_dq = dq_gpu.iter().zip(dq_ref.iter()).map(|(&a, &b)| ((a as f64) - b).abs()).fold(0.0f64, f64::max);
+            let abs_dk = dk_gpu.iter().zip(dk_ref.iter()).map(|(&a, &b)| ((a as f64) - b).abs()).fold(0.0f64, f64::max);
+            assert!(abs_dq < 1e-3, "1k var={variant} case {case_idx} abs_dq={abs_dq}");
+            assert!(abs_dk < 1e-3, "1k var={variant} case {case_idx} abs_dk={abs_dk}");
+        } else {
+            let err_dq = rel_l2_f32_vs_f64(&dq_gpu, &dq_ref);
+            let err_dk = rel_l2_f32_vs_f64(&dk_gpu, &dk_ref);
+            assert!(err_dq < 5e-3, "1k var={variant} case {case_idx} err_dq={err_dq}");
+            assert!(err_dk < 5e-3, "1k var={variant} case {case_idx} err_dk={err_dk}");
+        }
+        let err_dv = rel_l2_f32_vs_f64(&dv_gpu, &dv_ref);
+        assert!(err_dv < 5e-3, "1k var={variant} case {case_idx} err_dv={err_dv}");
+    }
+}
+
+#[test]
+fn test_flash_attn_bwd_1k_b64q32_matches_cpu_f64() {
+    verify_fa2_bwd_1k_variant_matches_cpu_f64(1, 9200);
+}
+
+#[test]
+fn test_flash_attn_bwd_1k_b128q32_matches_cpu_f64() {
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let caps = dev.flash_attn_capability_flags().expect("fa capability flags");
+    if dev.info().sm_major >= 8 {
+        assert_ne!(
+            caps & CudaDevice::FA_CAP_BWD_1K_B128Q32,
+            0,
+            "SM >= 8.0 must support FA2 1-kernel b128q32 (caps=0x{caps:x})"
+        );
+    }
+    verify_fa2_bwd_1k_variant_matches_cpu_f64(2, 9300);
+}
+
+#[test]
+fn test_lora_bwd_fused_grad_up_and_dh_matches_cublas() {
+    use crate::timestep_sampler::SplitMix64;
+    use std::time::Instant;
+
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let rank = 32usize;
+
+    let cases = [
+        ("single_partial_cta_96x64", 96usize, 64usize, 64usize, 32usize, 32usize, 0usize, 0usize, 0usize, 1.10f32, true),
+        ("tail_137x2048", 137usize, 2048usize, 2048usize, 32usize, 32usize, 0usize, 0usize, 0usize, 0.37f32, true),
+        ("strided_qkv_512x2048", 512usize, 2048usize, 6144usize, 96usize, 96usize, 2048usize, 32usize, 32usize, 1.25f32, true),
+        ("ca_small_512x2048", 512usize, 2048usize, 2048usize, 32usize, 32usize, 0usize, 0usize, 0usize, 0.80f32, false),
+        ("wrap_3952x256", 3952usize, 256usize, 256usize, 32usize, 32usize, 0usize, 0usize, 0usize, 0.60f32, false),
+        ("dit_3952x2048", 3952usize, 2048usize, 2048usize, 32usize, 32usize, 0usize, 0usize, 0usize, 0.75f32, false),
+        ("dit_3952x8192", 3952usize, 8192usize, 8192usize, 32usize, 32usize, 0usize, 0usize, 0usize, 0.50f32, false),
+    ];
+
+    for (ci, &(name, rows, out_dim, dy_ld, h_ld, dh_ld, dy_off, h_off, dh_off, grad_scale, check_cpu)) in
+        cases.iter().enumerate()
+    {
+        let mut rng = SplitMix64::new(9400 + ci as u64);
+        let mut dy_host = vec![Bf16::ZERO; rows * dy_ld];
+        let mut h_host = vec![Bf16::ZERO; rows * h_ld];
+        let up_host: Vec<Bf16> = (0..out_dim * rank)
+            .map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.25))
+            .collect();
+        let gu_init: Vec<f32> = (0..out_dim * rank)
+            .map(|_| rng.next_normal_f32() * 0.15)
+            .collect();
+
+        for r in 0..rows {
+            for c in 0..out_dim {
+                dy_host[r * dy_ld + dy_off + c] = Bf16::from_f32(rng.next_normal_f32() * 0.5);
+            }
+            for c in 0..rank {
+                h_host[r * h_ld + h_off + c] = Bf16::from_f32(rng.next_normal_f32() * 0.5);
+            }
+        }
+
+        let mut d_dy = GpuBuf::alloc_bf16(dy_host.len()).unwrap();
+        let mut d_h = GpuBuf::alloc_bf16(h_host.len()).unwrap();
+        let mut d_up = GpuBuf::alloc_bf16(up_host.len()).unwrap();
+        d_dy.copy_from_bf16(&dy_host).unwrap();
+        d_h.copy_from_bf16(&h_host).unwrap();
+        d_up.copy_from_bf16(&up_host).unwrap();
+
+        let mut d_gu_ref = GpuBuf::alloc_f32(gu_init.len()).unwrap();
+        let mut d_dh_ref = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+        let mut d_gu_fus = GpuBuf::alloc_f32(gu_init.len()).unwrap();
+        let mut d_dh_fus = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+
+        // Fill target slice with non-zero sentinels to verify `dh = dy @ up` overwrites rather than accumulates,
+        // while keeping strided padding at zero to catch out-of-bounds writes.
+        let mut dh_sentinel = vec![Bf16::ZERO; rows * dh_ld];
+        for r in 0..rows {
+            for c in dh_off..dh_off + rank {
+                dh_sentinel[r * dh_ld + c] = Bf16::from_f32(9.5);
+            }
+        }
+
+        d_gu_ref.copy_from_f32(&gu_init).unwrap();
+        d_dh_ref.copy_from_bf16(&dh_sentinel).unwrap();
+        d_gu_fus.copy_from_f32(&gu_init).unwrap();
+        d_dh_fus.copy_from_bf16(&dh_sentinel).unwrap();
+
+        let grad_scale2 = grad_scale * 0.75f32;
+        unsafe {
+            let dy_p = d_dy.as_bf16_ptr().add(dy_off);
+            let h_p = d_h.as_bf16_ptr().add(h_off);
+            let up_p = d_up.as_bf16_ptr();
+            let dh_ref_p = d_dh_ref.as_bf16_mut_ptr().add(dh_off);
+            let dh_fus_p = d_dh_fus.as_bf16_mut_ptr().add(dh_off);
+
+            for &gs in &[grad_scale, grad_scale2] {
+                dev.gemm_bf16_f32out_strided_raw(
+                    dy_p,
+                    dy_ld as i32,
+                    h_p,
+                    h_ld as i32,
+                    d_gu_ref.as_f32_mut_ptr(),
+                    rank as i32,
+                    out_dim as i32,
+                    rank as i32,
+                    rows as i32,
+                    true,
+                    false,
+                    gs,
+                    1.0,
+                )
+                .unwrap();
+                dev.gemm_bf16_strided_raw(
+                    rows as i32,
+                    rank as i32,
+                    out_dim as i32,
+                    dy_p,
+                    dy_ld as i32,
+                    false,
+                    up_p,
+                    rank as i32,
+                    false,
+                    dh_ref_p,
+                    dh_ld as i32,
+                    1.0,
+                    0.0,
+                )
+                .unwrap();
+
+                dev.lora_bwd_grad_up_and_dh_bf16_r32_strided_raw(
+                    dy_p,
+                    dy_ld as i64,
+                    h_p,
+                    h_ld as i64,
+                    up_p,
+                    d_gu_fus.as_f32_mut_ptr(),
+                    dh_fus_p,
+                    dh_ld as i64,
+                    rows as i32,
+                    out_dim as i32,
+                    gs,
+                )
+                .unwrap();
+            }
+        }
+        dev.sync().unwrap();
+
+        let gu_ref = d_gu_ref.copy_to_f32(gu_init.len()).unwrap();
+        let gu_fus = d_gu_fus.copy_to_f32(gu_init.len()).unwrap();
+        let dh_ref_raw = d_dh_ref.copy_to_bf16(rows * dh_ld).unwrap();
+        let dh_fus_raw = d_dh_fus.copy_to_bf16(rows * dh_ld).unwrap();
+
+        let mut dh_ref_slice = Vec::with_capacity(rows * rank);
+        let mut dh_fus_slice = Vec::with_capacity(rows * rank);
+        for r in 0..rows {
+            for c in 0..dh_ld {
+                let v_fus = dh_fus_raw[r * dh_ld + c];
+                if c >= dh_off && c < dh_off + rank {
+                    dh_ref_slice.push(dh_ref_raw[r * dh_ld + c].to_f32() as f64);
+                    dh_fus_slice.push(v_fus.to_f32());
+                } else {
+                    assert_eq!(v_fus.0, 0, "{name}: strided padding corrupted at row={r} col={c}");
+                }
+            }
+        }
+        let gu_ref_f64: Vec<f64> = gu_ref.iter().map(|&x| x as f64).collect();
+        let rel_gu = rel_l2_f32_vs_f64(&gu_fus, &gu_ref_f64);
+        let rel_dh = rel_l2_f32_vs_f64(&dh_fus_slice, &dh_ref_slice);
+        eprintln!("[lora_fused_bwd] {name}: vs_cublas(2pass) rel_gu={rel_gu:.3e} rel_dh={rel_dh:.3e}");
+        assert!(rel_gu <= 3e-3, "{name}: rel_gu={rel_gu}");
+        assert!(rel_dh <= 3e-3, "{name}: rel_dh={rel_dh}");
+
+        if check_cpu {
+            let mut gu_cpu: Vec<f64> = gu_init.iter().map(|&x| x as f64).collect();
+            let mut dh_cpu = vec![0.0f64; rows * rank];
+            let total_gs = (grad_scale as f64) + (grad_scale2 as f64);
+            for r in 0..rows {
+                for n in 0..out_dim {
+                    let dy_v = dy_host[r * dy_ld + dy_off + n].to_f32() as f64;
+                    for k in 0..rank {
+                        let h_v = h_host[r * h_ld + h_off + k].to_f32() as f64;
+                        let u_v = up_host[n * rank + k].to_f32() as f64;
+                        gu_cpu[n * rank + k] += total_gs * dy_v * h_v;
+                        dh_cpu[r * rank + k] += dy_v * u_v;
+                    }
+                }
+            }
+            let cpu_rel_gu = rel_l2_f32_vs_f64(&gu_fus, &gu_cpu);
+            let cpu_rel_dh = rel_l2_f32_vs_f64(&dh_fus_slice, &dh_cpu);
+            eprintln!("[lora_fused_bwd] {name}: vs_cpu_f64(2pass) rel_gu={cpu_rel_gu:.3e} rel_dh={cpu_rel_dh:.3e}");
+            assert!(cpu_rel_gu <= 3e-3, "{name}: cpu_rel_gu={cpu_rel_gu}");
+            assert!(cpu_rel_dh <= 3e-3, "{name}: cpu_rel_dh={cpu_rel_dh}");
+        }
+
+        if (rows >= 3952 && out_dim >= 2048) || (rows == 512 && out_dim == 2048 && dy_off == 0) {
+            let warm = 3usize;
+            let iters = 10usize;
+            unsafe {
+                let dy_p = d_dy.as_bf16_ptr().add(dy_off);
+                let h_p = d_h.as_bf16_ptr().add(h_off);
+                let up_p = d_up.as_bf16_ptr();
+                let dh_ref_p = d_dh_ref.as_bf16_mut_ptr().add(dh_off);
+                let dh_fus_p = d_dh_fus.as_bf16_mut_ptr().add(dh_off);
+                for _ in 0..warm {
+                    dev.gemm_bf16_f32out_strided_raw(
+                        dy_p, dy_ld as i32, h_p, h_ld as i32,
+                        d_gu_ref.as_f32_mut_ptr(), rank as i32,
+                        out_dim as i32, rank as i32, rows as i32,
+                        true, false, grad_scale, 1.0,
+                    ).unwrap();
+                    dev.gemm_bf16_strided_raw(
+                        rows as i32, rank as i32, out_dim as i32,
+                        dy_p, dy_ld as i32, false, up_p, rank as i32, false,
+                        dh_ref_p, dh_ld as i32, 1.0, 0.0,
+                    ).unwrap();
+                    dev.lora_bwd_grad_up_and_dh_bf16_r32_strided_raw(
+                        dy_p, dy_ld as i64, h_p, h_ld as i64, up_p,
+                        d_gu_fus.as_f32_mut_ptr(), dh_fus_p, dh_ld as i64,
+                        rows as i32, out_dim as i32, grad_scale,
+                    ).unwrap();
+                }
+                dev.sync().unwrap();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    dev.gemm_bf16_f32out_strided_raw(
+                        dy_p, dy_ld as i32, h_p, h_ld as i32,
+                        d_gu_ref.as_f32_mut_ptr(), rank as i32,
+                        out_dim as i32, rank as i32, rows as i32,
+                        true, false, grad_scale, 1.0,
+                    ).unwrap();
+                    dev.gemm_bf16_strided_raw(
+                        rows as i32, rank as i32, out_dim as i32,
+                        dy_p, dy_ld as i32, false, up_p, rank as i32, false,
+                        dh_ref_p, dh_ld as i32, 1.0, 0.0,
+                    ).unwrap();
+                }
+                dev.sync().unwrap();
+                let cublas_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    dev.lora_bwd_grad_up_and_dh_bf16_r32_strided_raw(
+                        dy_p, dy_ld as i64, h_p, h_ld as i64, up_p,
+                        d_gu_fus.as_f32_mut_ptr(), dh_fus_p, dh_ld as i64,
+                        rows as i32, out_dim as i32, grad_scale,
+                    ).unwrap();
+                }
+                dev.sync().unwrap();
+                let fused_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                eprintln!(
+                    "[lora_fused_bwd:timing] {name}: cublas_2gemm={cublas_ms:.3}ms fused_1pass={fused_ms:.3}ms speedup={:.2}x",
+                    cublas_ms / fused_ms
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bench_fa2_bwd_1k_b128q32_vs_2k_realistic() {
+    use crate::timestep_sampler::SplitMix64;
+    use std::time::Instant;
+
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let nh = 16usize;
+    let hd = 128usize;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+
+    for &(sq, skv) in &[(3952usize, 3952usize), (4032usize, 4032usize)] {
+        let mut rng = SplitMix64::new(9500 + sq as u64);
+        let elems = sq * nh * hd;
+        let q_h: Vec<Bf16> = (0..elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let k_h: Vec<Bf16> = (0..elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let v_h: Vec<Bf16> = (0..elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let do_h: Vec<Bf16> = (0..elems).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+
+        let mut d_q = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_k = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_v = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_do = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_out = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_lse = GpuBuf::alloc_f32(nh * sq).unwrap();
+        let mut d_dot = GpuBuf::alloc_f32(nh * sq).unwrap();
+        let mut d_dq_acc = GpuBuf::alloc_f32(elems).unwrap();
+        let mut d_dq = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_dk = GpuBuf::alloc_bf16(elems).unwrap();
+        let mut d_dv = GpuBuf::alloc_bf16(elems).unwrap();
+        d_q.copy_from_bf16(&q_h).unwrap();
+        d_k.copy_from_bf16(&k_h).unwrap();
+        d_v.copy_from_bf16(&v_h).unwrap();
+        d_do.copy_from_bf16(&do_h).unwrap();
+
+        unsafe {
+            dev.flash_attn_fwd_bf16_d128_raw(
+                d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                d_out.as_bf16_mut_ptr(), d_lse.as_f32_mut_ptr(),
+                nh as i32, sq as i32, skv as i32, scale,
+            ).unwrap();
+            let iters = 5usize;
+            for _ in 0..2 {
+                dev.flash_attn_bwd_2kernel_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(), d_do.as_bf16_ptr(), d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(), d_dq.as_bf16_mut_ptr(), d_dk.as_bf16_mut_ptr(),
+                    d_dv.as_bf16_mut_ptr(), nh as i32, sq as i32, skv as i32, scale,
+                    0, 0, 0, 0, 0, 0,
+                ).unwrap();
+                dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(), d_do.as_bf16_ptr(), d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(), d_dq_acc.as_f32_mut_ptr(), d_dq.as_bf16_mut_ptr(),
+                    d_dk.as_bf16_mut_ptr(), d_dv.as_bf16_mut_ptr(),
+                    nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, 0, 2,
+                ).unwrap();
+            }
+            dev.sync().unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                dev.flash_attn_bwd_2kernel_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(), d_do.as_bf16_ptr(), d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(), d_dq.as_bf16_mut_ptr(), d_dk.as_bf16_mut_ptr(),
+                    d_dv.as_bf16_mut_ptr(), nh as i32, sq as i32, skv as i32, scale,
+                    0, 0, 0, 0, 0, 0,
+                ).unwrap();
+            }
+            dev.sync().unwrap();
+            let two_k_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+                    d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                    d_out.as_bf16_ptr(), d_do.as_bf16_ptr(), d_lse.as_f32_ptr(),
+                    d_dot.as_f32_mut_ptr(), d_dq_acc.as_f32_mut_ptr(), d_dq.as_bf16_mut_ptr(),
+                    d_dk.as_bf16_mut_ptr(), d_dv.as_bf16_mut_ptr(),
+                    nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, 0, 2,
+                ).unwrap();
+            }
+            dev.sync().unwrap();
+            let one_k_b128_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let mode = dev.flash_attn_bwd_autotune_select_strided(
+                d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+                d_out.as_bf16_ptr(), d_do.as_bf16_ptr(), d_lse.as_f32_ptr(),
+                d_dot.as_f32_mut_ptr(), d_dq_acc.as_f32_mut_ptr(), d_dq.as_bf16_mut_ptr(),
+                d_dk.as_bf16_mut_ptr(), d_dv.as_bf16_mut_ptr(),
+                nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, 0, true,
+            ).unwrap();
+            eprintln!(
+                "[fa2_bwd:realistic_bench] (H={nh},L={sq}) 2k_b64_b64={two_k_ms:.3}ms 1k_b128q32={one_k_b128_ms:.3}ms autotune_mode={mode}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_lora_fused_bwd_integration_all_4_callsites_and_fallbacks() {
+    use crate::timestep_sampler::SplitMix64;
+
+    struct OverrideReset;
+    impl Drop for OverrideReset {
+        fn drop(&mut self) {
+            TEST_LORA_FUSED_BWD_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+            TEST_BASE_QKV_FUSED_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+            TEST_LORA_PACKED_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+            TEST_LORA_H_CACHE_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let _prof_guard = lock_profile_exclusive();
+    let _override_guard = OverrideReset;
+
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let mut rng = SplitMix64::new(97001);
+    let rand_bf16 = |rng: &mut SplitMix64, len: usize, std_dev: f32| -> GpuBuf {
+        let v: Vec<Bf16> = (0..len)
+            .map(|_| Bf16::from_f32(rng.next_normal_f32() * std_dev))
+            .collect();
+        let mut b = GpuBuf::alloc_bf16(len).unwrap();
+        b.copy_from_bf16(&v).unwrap();
+        b
+    };
+    let ones_bf16 = |len: usize| -> GpuBuf {
+        let mut b = GpuBuf::alloc_bf16(len).unwrap();
+        b.copy_from_bf16(&vec![Bf16::from_f32(1.0); len]).unwrap();
+        b
+    };
+    let rand_adaln = |rng: &mut SplitMix64, chunks: usize| -> AdaLnLoraWeights {
+        AdaLnLoraWeights {
+            fc1: rand_bf16(rng, DIT_ADALN_LORA_DIM * DIT_DIM, 0.02),
+            fc2: rand_bf16(rng, chunks * DIT_DIM * DIT_ADALN_LORA_DIM, 0.02),
+        }
+    };
+    let make_blk = |rng: &mut SplitMix64| -> DiTBlockWeights {
+        DiTBlockWeights {
+            adaln_sa: rand_adaln(rng, 3),
+            self_attn: DiTAttentionWeights::from_qkv_fused(
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                ones_bf16(DIT_DIM),
+                ones_bf16(DIT_DIM),
+            ),
+            adaln_ca: rand_adaln(rng, 3),
+            cross_attn: DiTAttentionWeights::from_qkv_separate(
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_CTX_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_CTX_DIM, 0.02),
+                rand_bf16(rng, DIT_DIM * DIT_DIM, 0.02),
+                ones_bf16(DIT_DIM),
+                ones_bf16(DIT_DIM),
+            ),
+            adaln_mlp: rand_adaln(rng, 3),
+            mlp_fc1: rand_bf16(rng, DIT_MLP_DIM * DIT_DIM, 0.02),
+            mlp_fc2: rand_bf16(rng, DIT_DIM * DIT_MLP_DIM, 0.02),
+        }
+    };
+
+    let n_blocks = 2usize;
+    let dit = AnimaDiT {
+        x_embed_w: rand_bf16(&mut rng, DIT_DIM * DIT_PATCH_IN_DIM, 0.02),
+        t_embed_fc1: rand_bf16(&mut rng, DIT_DIM * DIT_DIM, 0.02),
+        t_embed_fc2: rand_bf16(&mut rng, 3 * DIT_DIM * DIT_DIM, 0.02),
+        t_embed_norm: ones_bf16(DIT_DIM),
+        blocks: (0..n_blocks).map(|_| make_blk(&mut rng)).collect(),
+        final_adaln: rand_adaln(&mut rng, 2),
+        final_linear: rand_bf16(&mut rng, DIT_PATCH_OUT_DIM * DIT_DIM, 0.02),
+    };
+
+    // rows = (24/2) * (16/2) = 96 (single partial CTA: 64 <= 96 < 128);
+    // ctx_len = 72 (>= 64, multiple of 8 for fused bwd_ca_kv_mode).
+    let (t, h, w, ctx_len, rank) = (1usize, 24usize, 16usize, 72usize, 32usize);
+    let lat_n = DIT_IN_CHANNELS * t * h * w;
+    let latent: Vec<Bf16> = (0..lat_n)
+        .map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5))
+        .collect();
+    let target: Vec<f32> = (0..lat_n).map(|_| rng.next_normal_f32() * 0.5).collect();
+    let context: Vec<Bf16> = (0..ctx_len * DIT_CTX_DIM)
+        .map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.1))
+        .collect();
+
+    let seed_nonzero_up = |ls: &mut LoraSet, seed: u64| {
+        let mut r = SplitMix64::new(seed);
+        for b in 0..n_blocks {
+            for &kind in &LoraTargetKind::ALL {
+                let p = ls.pair_mut(b, kind);
+                let up_vals: Vec<f32> = (0..p.out_dim * p.rank)
+                    .map(|_| r.next_normal_f32() * 0.02)
+                    .collect();
+                p.up.copy_from_f32(&up_vals).unwrap();
+            }
+        }
+        ls.sync_bf16_cache(&dev, LoraTargetKind::MASK_ALL).unwrap();
+    };
+
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&av, &bv) in a.iter().zip(b.iter()) {
+            let d = (av as f64) - (bv as f64);
+            err_sq += d * d;
+            ref_sq += (bv as f64) * (bv as f64);
+        }
+        err_sq.sqrt() / ref_sq.sqrt().max(1e-12)
+    };
+
+    TEST_LORA_PACKED_OVERRIDE.store(2, std::sync::atomic::Ordering::Relaxed);
+    TEST_LORA_H_CACHE_OVERRIDE.store(2, std::sync::atomic::Ordering::Relaxed);
+
+    // Exercise both base_qkv_fused = false (bwd_sa_qkv_mode) and true (bwd_sa_qkv_fused_mode),
+    // plus bwd_ca_kv_mode and linear_lora_backward across grad_accum=2,
+    // comparing split1 (2), split4 (3), and autotune Auto (4) against cuBLAS Off (1).
+    for &base_qkv_fused_ovr in &[1u8, 2u8] {
+        TEST_BASE_QKV_FUSED_OVERRIDE.store(base_qkv_fused_ovr, std::sync::atomic::Ordering::Relaxed);
+        let mut lora_off = LoraSet::new_initialized(
+            n_blocks, DIT_DIM, DIT_MLP_DIM, DIT_CTX_DIM, rank, rank as f32, 313, 0.02,
+        ).unwrap();
+        seed_nonzero_up(&mut lora_off, 414);
+        let mut ws_off = DiTTrainWorkspace::new_with_resolved_counts_for_test(t, h, w, ctx_len, rank, 1, 1).unwrap();
+
+        TEST_LORA_FUSED_BWD_OVERRIDE.store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(!lora_fused_bwd_enabled());
+        let l_off_0 = dit.forward_train_and_backward_masked(
+            &dev, &mut ws_off, &mut lora_off, LoraTargetKind::MASK_ALL, None, 0.5, &latent, &[0.5], &context, &target,
+        ).unwrap();
+        let l_off_1 = dit.forward_train_and_backward_masked(
+            &dev, &mut ws_off, &mut lora_off, LoraTargetKind::MASK_ALL, None, 0.5, &latent, &[0.5], &context, &target,
+        ).unwrap();
+
+        for &(fused_ovr, mode_tag) in &[(2u8, "split1"), (3u8, "split4"), (4u8, "auto")] {
+            let mut lora_on = LoraSet::new_initialized(
+                n_blocks, DIT_DIM, DIT_MLP_DIM, DIT_CTX_DIM, rank, rank as f32, 313, 0.02,
+            ).unwrap();
+            seed_nonzero_up(&mut lora_on, 414);
+            let mut ws_on = DiTTrainWorkspace::new_with_resolved_counts_for_test(t, h, w, ctx_len, rank, 1, 1).unwrap();
+
+            TEST_LORA_FUSED_BWD_OVERRIDE.store(fused_ovr, std::sync::atomic::Ordering::Relaxed);
+            assert!(lora_fused_bwd_enabled());
+            let l_on_0 = dit.forward_train_and_backward_masked(
+                &dev, &mut ws_on, &mut lora_on, LoraTargetKind::MASK_ALL, None, 0.5, &latent, &[0.5], &context, &target,
+            ).unwrap();
+            let l_on_1 = dit.forward_train_and_backward_masked(
+                &dev, &mut ws_on, &mut lora_on, LoraTargetKind::MASK_ALL, None, 0.5, &latent, &[0.5], &context, &target,
+            ).unwrap();
+
+            assert_eq!(l_on_0, l_off_0, "loss0 mismatch mode={mode_tag} base_qkv_fused={base_qkv_fused_ovr}");
+            assert_eq!(l_on_1, l_off_1, "loss1 mismatch mode={mode_tag} base_qkv_fused={base_qkv_fused_ovr}");
+
+            for b in 0..n_blocks {
+                for &kind in &LoraTargetKind::ALL {
+                    let po = lora_off.pair(b, kind);
+                    let pf = lora_on.pair(b, kind);
+                    let gu_o = po.grad_up.copy_to_f32(po.out_dim * po.rank).unwrap();
+                    let gu_f = pf.grad_up.copy_to_f32(pf.out_dim * pf.rank).unwrap();
+                    let gd_o = po.grad_down.copy_to_f32(po.rank * po.in_dim).unwrap();
+                    let gd_f = pf.grad_down.copy_to_f32(pf.rank * pf.in_dim).unwrap();
+                    let rel_gu = rel_l2(&gu_f, &gu_o);
+                    let rel_gd = rel_l2(&gd_f, &gd_o);
+                    assert!(
+                        rel_gu <= 1e-2,
+                        "mode={mode_tag} base_qkv_fused={base_qkv_fused_ovr} blk={b} {kind:?}: rel_gu={rel_gu}"
+                    );
+                    assert!(
+                        rel_gd <= 1e-2,
+                        "mode={mode_tag} base_qkv_fused={base_qkv_fused_ovr} blk={b} {kind:?}: rel_gd={rel_gd}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Exercise fallback guard branches in lora_bwd_grad_up_and_dh_strided:
+    //   1) rank != 32 (rank=16)
+    //   2) rows < 64 (rows=63)
+    //   3) out_dim % 64 != 0 (out_dim=96)
+    //   4) h_ld & 7 != 0 (h_ld=36 with rank=32)
+    //   5) misaligned 16B pointer (dy offset +1 element)
+    TEST_LORA_FUSED_BWD_OVERRIDE.store(2, std::sync::atomic::Ordering::Relaxed);
+    let fallback_cases = [
+        ("rank_16", 96usize, 128usize, 128usize, 16usize, 16usize, 16usize, 0usize),
+        ("rows_63", 63usize, 128usize, 128usize, 32usize, 32usize, 32usize, 0usize),
+        ("out_dim_96", 96usize, 96usize, 96usize, 32usize, 32usize, 32usize, 0usize),
+        ("h_ld_36", 96usize, 128usize, 128usize, 36usize, 32usize, 32usize, 0usize),
+        ("misaligned_dy_p1", 96usize, 128usize, 129usize, 32usize, 32usize, 32usize, 1usize),
+    ];
+    for (ci, &(name, rows, out_dim, dy_ld, h_ld, dh_ld, rk, dy_off)) in fallback_cases.iter().enumerate() {
+        let mut frng = SplitMix64::new(98000 + ci as u64);
+        let dy_h: Vec<Bf16> = (0..rows * dy_ld + dy_off)
+            .map(|_| Bf16::from_f32(frng.next_normal_f32() * 0.4))
+            .collect();
+        let h_h: Vec<Bf16> = (0..rows * h_ld)
+            .map(|_| Bf16::from_f32(frng.next_normal_f32() * 0.4))
+            .collect();
+        let up_h: Vec<Bf16> = (0..out_dim * rk)
+            .map(|_| Bf16::from_f32(frng.next_normal_f32() * 0.3))
+            .collect();
+        let gu_init: Vec<f32> = (0..out_dim * rk)
+            .map(|_| frng.next_normal_f32() * 0.1)
+            .collect();
+
+        let mut d_dy = GpuBuf::alloc_bf16(dy_h.len()).unwrap();
+        let mut d_h = GpuBuf::alloc_bf16(h_h.len()).unwrap();
+        let mut d_up = GpuBuf::alloc_bf16(up_h.len()).unwrap();
+        d_dy.copy_from_bf16(&dy_h).unwrap();
+        d_h.copy_from_bf16(&h_h).unwrap();
+        d_up.copy_from_bf16(&up_h).unwrap();
+
+        let mut d_gu_ref = GpuBuf::alloc_f32(gu_init.len()).unwrap();
+        let mut d_dh_ref = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+        let mut d_gu_grd = GpuBuf::alloc_f32(gu_init.len()).unwrap();
+        let mut d_dh_grd = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+        d_gu_ref.copy_from_f32(&gu_init).unwrap();
+        d_dh_ref.copy_from_bf16(&vec![Bf16::from_f32(-5.25); rows * dh_ld]).unwrap();
+        d_gu_grd.copy_from_f32(&gu_init).unwrap();
+        d_dh_grd.copy_from_bf16(&vec![Bf16::from_f32(-5.25); rows * dh_ld]).unwrap();
+
+        let gs = 0.65f32;
+        unsafe {
+            let dy_p = d_dy.as_bf16_ptr().add(dy_off);
+            dev.gemm_bf16_f32out_strided_raw(
+                dy_p, dy_ld as i32, d_h.as_bf16_ptr(), h_ld as i32,
+                d_gu_ref.as_f32_mut_ptr(), rk as i32, out_dim as i32, rk as i32, rows as i32,
+                true, false, gs, 1.0,
+            ).unwrap();
+            dev.gemm_bf16_strided_raw(
+                rows as i32, rk as i32, out_dim as i32,
+                dy_p, dy_ld as i32, false, d_up.as_bf16_ptr(), rk as i32, false,
+                d_dh_ref.as_bf16_mut_ptr(), dh_ld as i32, 1.0, 0.0,
+            ).unwrap();
+            lora_bwd_grad_up_and_dh_strided(
+                &dev, dy_p, dy_ld, d_h.as_bf16_ptr(), h_ld, d_up.as_bf16_ptr(),
+                d_gu_grd.as_f32_mut_ptr(), d_dh_grd.as_bf16_mut_ptr(), dh_ld,
+                rows, out_dim, rk, gs,
+            ).unwrap();
+        }
+        dev.sync().unwrap();
+
+        assert_eq!(
+            d_gu_grd.copy_to_f32(gu_init.len()).unwrap(),
+            d_gu_ref.copy_to_f32(gu_init.len()).unwrap(),
+            "fallback {name}: grad_up mismatch"
+        );
+        let dh_g: Vec<u16> = d_dh_grd.copy_to_bf16(rows * dh_ld).unwrap().iter().map(|b| b.0).collect();
+        let dh_r: Vec<u16> = d_dh_ref.copy_to_bf16(rows * dh_ld).unwrap().iter().map(|b| b.0).collect();
+        assert_eq!(dh_g, dh_r, "fallback {name}: dh mismatch");
+    }
+}
+
+#[test]
+fn test_fa2_fwd_autotune_and_alias_cache() {
+    use crate::timestep_sampler::SplitMix64;
+
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let (nh, sq, skv, hd) = (5usize, 257usize, 263usize, 128usize);
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut rng = SplitMix64::new(99100);
+    let q_h: Vec<Bf16> = (0..sq * nh * hd).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+    let k_h: Vec<Bf16> = (0..skv * nh * hd).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+    let v_h: Vec<Bf16> = (0..skv * nh * hd).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+
+    let mut d_q = GpuBuf::alloc_bf16(q_h.len()).unwrap();
+    let mut d_k = GpuBuf::alloc_bf16(k_h.len()).unwrap();
+    let mut d_v = GpuBuf::alloc_bf16(v_h.len()).unwrap();
+    let mut d_out_tune = GpuBuf::alloc_bf16(q_h.len()).unwrap();
+    let mut d_out_b64 = GpuBuf::alloc_bf16(q_h.len()).unwrap();
+    let mut d_lse_tune = GpuBuf::alloc_f32(nh * sq).unwrap();
+    let mut d_lse_b64 = GpuBuf::alloc_f32(nh * sq).unwrap();
+    d_q.copy_from_bf16(&q_h).unwrap();
+    d_k.copy_from_bf16(&k_h).unwrap();
+    d_v.copy_from_bf16(&v_h).unwrap();
+
+    // Aliased call (out == q) must fall back to mode 1 without poisoning the autotune cache.
+    unsafe {
+        let alias_mode = dev.flash_attn_fwd_autotune_select_strided(
+            d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+            d_q.as_bf16_mut_ptr(), d_lse_tune.as_f32_mut_ptr(),
+            nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, false,
+        ).unwrap();
+        assert_eq!(alias_mode, 1);
+    }
+    let cached_after_alias = dev.flash_attn_fwd_autotune_query(nh as i32, sq as i32, skv as i32).unwrap();
+    assert_eq!(cached_after_alias, None, "aliased select must not cache fallback mode");
+
+    // Reload Q (overwritten by aliased probe above) and run clean autotune selection.
+    d_q.copy_from_bf16(&q_h).unwrap();
+    let selected_mode = unsafe {
+        dev.flash_attn_fwd_autotune_select_strided(
+            d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+            d_out_tune.as_bf16_mut_ptr(), d_lse_tune.as_f32_mut_ptr(),
+            nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, false,
+        ).unwrap()
+    };
+    assert!(selected_mode == 1 || selected_mode == 2, "unexpected mode {selected_mode}");
+    let cached_after_clean = dev.flash_attn_fwd_autotune_query(nh as i32, sq as i32, skv as i32).unwrap();
+    assert_eq!(cached_after_clean, Some(selected_mode));
+
+    let variant = if selected_mode == 2 { 1 } else { 0 };
+    unsafe {
+        dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+            d_out_tune.as_bf16_mut_ptr(), d_lse_tune.as_f32_mut_ptr(),
+            nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, variant,
+        ).unwrap();
+        dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(), d_k.as_bf16_ptr(), d_v.as_bf16_ptr(),
+            d_out_b64.as_bf16_mut_ptr(), d_lse_b64.as_f32_mut_ptr(),
+            nh as i32, sq as i32, skv as i32, scale, 0, 0, 0, 0,
+        ).unwrap();
+    }
+    dev.sync().unwrap();
+    let out_t: Vec<f32> = d_out_tune.copy_to_bf16(q_h.len()).unwrap().iter().map(|b| b.to_f32()).collect();
+    let out_b64: Vec<f64> = d_out_b64.copy_to_bf16(q_h.len()).unwrap().iter().map(|b| b.to_f32() as f64).collect();
+    let rel_err = rel_l2_f32_vs_f64(&out_t, &out_b64);
+    assert!(rel_err <= 2e-3, "fa2 fwd selected variant rel_err={rel_err}");
+}
+
+#[test]
+fn test_lora_bwd_splitn_and_autotune() {
+    use crate::timestep_sampler::SplitMix64;
+
+    let _prof_guard = lock_profile_exclusive();
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let rk = 32usize;
+
+    let rel_l2 = |a: &[f32], b: &[f32]| -> f64 {
+        let mut err_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let d = (x as f64) - (y as f64);
+            err_sq += d * d;
+            ref_sq += (y as f64) * (y as f64);
+        }
+        err_sq.sqrt() / ref_sq.sqrt().max(1e-12)
+    };
+
+    let cases: &[(usize, usize, usize, usize, usize, &[i32])] = &[
+        (512, 2048, 2048 + 64, 40, 40, &[1, 2, 3, 4, 8, 16]),
+        (3952, 2048, 2048, 32, 32, &[1, 2, 4, 8]),
+        (96, 64, 64, 32, 32, &[1, 8]),
+        (135, 192, 192, 32, 32, &[1, 4]),
+    ];
+
+    for (ci, &(rows, out_dim, dy_ld, h_ld, dh_ld, splits)) in cases.iter().enumerate() {
+        let mut rng = SplitMix64::new(55000 + ci as u64);
+        let dy_h: Vec<Bf16> = (0..rows * dy_ld).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.4)).collect();
+        let h_h: Vec<Bf16> = (0..rows * h_ld).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+        let up_h: Vec<Bf16> = (0..out_dim * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.25)).collect();
+        let gu_init: Vec<f32> = (0..out_dim * rk).map(|_| rng.next_normal_f32() * 0.1).collect();
+
+        let mut d_dy = GpuBuf::alloc_bf16(rows * dy_ld).unwrap();
+        let mut d_h = GpuBuf::alloc_bf16(rows * h_ld).unwrap();
+        let mut d_up = GpuBuf::alloc_bf16(out_dim * rk).unwrap();
+        let mut d_gu_ref = GpuBuf::alloc_f32(out_dim * rk).unwrap();
+        let mut d_dh_ref = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+        let mut d_gu_sp = GpuBuf::alloc_f32(out_dim * rk).unwrap();
+        let mut d_dh_sp = GpuBuf::alloc_bf16(rows * dh_ld).unwrap();
+
+        d_dy.copy_from_bf16(&dy_h).unwrap();
+        d_h.copy_from_bf16(&h_h).unwrap();
+        d_up.copy_from_bf16(&up_h).unwrap();
+
+        d_gu_ref.copy_from_f32(&gu_init).unwrap();
+        d_dh_ref.copy_from_bf16(&vec![Bf16::from_f32(9.5); rows * dh_ld]).unwrap();
+        let gs0 = 0.75f32;
+        let gs1 = 1.25f32;
+        unsafe {
+            // Two passes (grad_accum=2) reference
+            for gs in [gs0, gs1] {
+                dev.gemm_bf16_f32out_strided_raw(
+                    d_dy.as_bf16_ptr(), dy_ld as i32,
+                    d_h.as_bf16_ptr(), h_ld as i32,
+                    d_gu_ref.as_f32_mut_ptr(), rk as i32,
+                    out_dim as i32, rk as i32, rows as i32,
+                    true, false, gs, 1.0,
+                ).unwrap();
+                dev.gemm_bf16_strided_raw(
+                    rows as i32, rk as i32, out_dim as i32,
+                    d_dy.as_bf16_ptr(), dy_ld as i32, false,
+                    d_up.as_bf16_ptr(), rk as i32, false,
+                    d_dh_ref.as_bf16_mut_ptr(), dh_ld as i32,
+                    1.0, 0.0,
+                ).unwrap();
+            }
+        }
+        dev.sync().unwrap();
+        let gu_ref = d_gu_ref.copy_to_f32(out_dim * rk).unwrap();
+        let dh_ref: Vec<f32> = d_dh_ref
+            .copy_to_bf16(rows * dh_ld)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.to_f32())
+            .collect();
+        let dh_cpu_f64: Option<Vec<f64>> = if rows <= 512 {
+            let mut out = vec![0.0f64; rows * rk];
+            for r in 0..rows {
+                for n in 0..out_dim {
+                    let dy_v = dy_h[r * dy_ld + n].to_f32() as f64;
+                    for c in 0..rk {
+                        let up_v = up_h[n * rk + c].to_f32() as f64;
+                        out[r * rk + c] += dy_v * up_v;
+                    }
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+
+        for &sp in splits.iter() {
+            d_gu_sp.copy_from_f32(&gu_init).unwrap();
+            d_dh_sp.copy_from_bf16(&vec![Bf16::from_f32(9.5); rows * dh_ld]).unwrap();
+            unsafe {
+                for gs in [gs0, gs1] {
+                    dev.lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided_raw(
+                        d_dy.as_bf16_ptr(), dy_ld as i64,
+                        d_h.as_bf16_ptr(), h_ld as i64,
+                        d_up.as_bf16_ptr(),
+                        d_gu_sp.as_f32_mut_ptr(),
+                        d_dh_sp.as_bf16_mut_ptr(), dh_ld as i64,
+                        rows as i32, out_dim as i32, gs, sp,
+                    ).unwrap();
+                }
+            }
+            dev.sync().unwrap();
+            let gu_sp = d_gu_sp.copy_to_f32(out_dim * rk).unwrap();
+            let dh_sp: Vec<f32> = d_dh_sp
+                .copy_to_bf16(rows * dh_ld)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.to_f32())
+                .collect();
+
+            // Active columns only (padding columns beyond rank=32 must stay sentinel 9.5)
+            let mut dh_sp_act = Vec::with_capacity(rows * rk);
+            let mut dh_ref_act = Vec::with_capacity(rows * rk);
+            for r in 0..rows {
+                for c in 0..rk {
+                    dh_sp_act.push(dh_sp[r * dh_ld + c]);
+                    dh_ref_act.push(dh_ref[r * dh_ld + c]);
+                }
+                for c in rk..dh_ld {
+                    assert_eq!(dh_sp[r * dh_ld + c], 9.5, "padding corrupted at ({r},{c})");
+                }
+            }
+
+            let rel_gu = rel_l2(&gu_sp, &gu_ref);
+            let rel_dh = rel_l2(&dh_sp_act, &dh_ref_act);
+            assert!(rel_gu <= 1e-4, "shape=({rows},{out_dim}) split={sp}: rel_gu={rel_gu}");
+            assert!(rel_dh <= 3.5e-3, "shape=({rows},{out_dim}) split={sp}: rel_dh={rel_dh}");
+            if let Some(ref cpu_ref) = dh_cpu_f64 {
+                let rel_cpu = rel_l2_f32_vs_f64(&dh_sp_act, cpu_ref);
+                assert!(rel_cpu <= 2.5e-3, "shape=({rows},{out_dim}) split={sp}: rel_cpu={rel_cpu}");
+            }
+        }
+    }
+
+    // Verify 3+ consecutive splitn launches properly self-zero internal dh_f32_ws / tile_done_ws.
+    {
+        let (rows, out_dim) = (512usize, 2048usize);
+        let mut rng = SplitMix64::new(56001);
+        for pass in 0..3u32 {
+            let dy_h: Vec<Bf16> = (0..rows * out_dim).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.4)).collect();
+            let h_h: Vec<Bf16> = (0..rows * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.5)).collect();
+            let up_h: Vec<Bf16> = (0..out_dim * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.25)).collect();
+            let mut d_dy = GpuBuf::alloc_bf16(rows * out_dim).unwrap();
+            let mut d_h = GpuBuf::alloc_bf16(rows * rk).unwrap();
+            let mut d_up = GpuBuf::alloc_bf16(out_dim * rk).unwrap();
+            let mut d_gu_ref = GpuBuf::alloc_f32(out_dim * rk).unwrap();
+            let mut d_dh_ref = GpuBuf::alloc_bf16(rows * rk).unwrap();
+            let mut d_gu_sp = GpuBuf::alloc_f32(out_dim * rk).unwrap();
+            let mut d_dh_sp = GpuBuf::alloc_bf16(rows * rk).unwrap();
+            d_dy.copy_from_bf16(&dy_h).unwrap();
+            d_h.copy_from_bf16(&h_h).unwrap();
+            d_up.copy_from_bf16(&up_h).unwrap();
+            d_gu_ref.copy_from_f32(&vec![0.0f32; out_dim * rk]).unwrap();
+            d_gu_sp.copy_from_f32(&vec![0.0f32; out_dim * rk]).unwrap();
+            unsafe {
+                dev.gemm_bf16_f32out_strided_raw(
+                    d_dy.as_bf16_ptr(), out_dim as i32,
+                    d_h.as_bf16_ptr(), rk as i32,
+                    d_gu_ref.as_f32_mut_ptr(), rk as i32,
+                    out_dim as i32, rk as i32, rows as i32,
+                    true, false, 1.0, 1.0,
+                ).unwrap();
+                dev.gemm_bf16_strided_raw(
+                    rows as i32, rk as i32, out_dim as i32,
+                    d_dy.as_bf16_ptr(), out_dim as i32, false,
+                    d_up.as_bf16_ptr(), rk as i32, false,
+                    d_dh_ref.as_bf16_mut_ptr(), rk as i32,
+                    1.0, 0.0,
+                ).unwrap();
+                dev.lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided_raw(
+                    d_dy.as_bf16_ptr(), out_dim as i64,
+                    d_h.as_bf16_ptr(), rk as i64,
+                    d_up.as_bf16_ptr(),
+                    d_gu_sp.as_f32_mut_ptr(),
+                    d_dh_sp.as_bf16_mut_ptr(), rk as i64,
+                    rows as i32, out_dim as i32, 1.0, 4,
+                ).unwrap();
+            }
+            dev.sync().unwrap();
+            let dh_r: Vec<f32> = d_dh_ref.copy_to_bf16(rows * rk).unwrap().into_iter().map(|b| b.to_f32()).collect();
+            let dh_s: Vec<f32> = d_dh_sp.copy_to_bf16(rows * rk).unwrap().into_iter().map(|b| b.to_f32()).collect();
+            let rel_dh = rel_l2(&dh_s, &dh_r);
+            assert!(rel_dh <= 3.5e-3, "consecutive pass={pass} rel_dh={rel_dh}");
+        }
+    }
+
+    // Alias guard: dh == dy must return -1 without poisoning s_lora_bwd_tune_cache.
+    {
+        let (rows, out_dim) = (515usize, 2048usize);
+        let mut rng = SplitMix64::new(56002);
+        let dy_h: Vec<Bf16> = (0..rows * out_dim).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.3)).collect();
+        let h_h: Vec<Bf16> = (0..rows * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.4)).collect();
+        let up_h: Vec<Bf16> = (0..out_dim * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.2)).collect();
+        let mut d_dy = GpuBuf::alloc_bf16(rows * out_dim).unwrap();
+        let mut d_h = GpuBuf::alloc_bf16(rows * rk).unwrap();
+        let mut d_up = GpuBuf::alloc_bf16(out_dim * rk).unwrap();
+        let mut d_dh = GpuBuf::alloc_bf16(rows * rk).unwrap();
+        d_dy.copy_from_bf16(&dy_h).unwrap();
+        d_h.copy_from_bf16(&h_h).unwrap();
+        d_up.copy_from_bf16(&up_h).unwrap();
+
+        let alias_sel = unsafe {
+            dev.lora_bwd_autotune_select_strided(
+                d_dy.as_bf16_ptr(), out_dim as i64,
+                d_h.as_bf16_ptr(), rk as i64,
+                d_up.as_bf16_ptr(),
+                d_dy.as_bf16_mut_ptr(), out_dim as i64,
+                rows as i32, out_dim as i32, 1.0, false,
+            ).unwrap()
+        };
+        assert_eq!(alias_sel, -1);
+        assert_eq!(
+            dev.lora_bwd_autotune_query(rows as i32, out_dim as i32).unwrap(),
+            None,
+            "aliased autotune probe must not cache fallback"
+        );
+
+        let clean_sel = unsafe {
+            dev.lora_bwd_autotune_select_strided(
+                d_dy.as_bf16_ptr(), out_dim as i64,
+                d_h.as_bf16_ptr(), rk as i64,
+                d_up.as_bf16_ptr(),
+                d_dh.as_bf16_mut_ptr(), rk as i64,
+                rows as i32, out_dim as i32, 1.0, true,
+            ).unwrap()
+        };
+        assert!(clean_sel == -1 || (1..=16).contains(&clean_sel), "unexpected mode {clean_sel}");
+        assert_eq!(
+            dev.lora_bwd_autotune_query(rows as i32, out_dim as i32).unwrap(),
+            Some(clean_sel)
+        );
+    }
+
+    // Autotune select & query across Anima training shapes.
+    for &(rows, out_dim) in &[(512usize, 2048usize), (3952usize, 2048usize), (3952usize, 8192usize)] {
+        let mut rng = SplitMix64::new(56003 + rows as u64 + out_dim as u64);
+        let dy_h: Vec<Bf16> = (0..rows * out_dim).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.3)).collect();
+        let h_h: Vec<Bf16> = (0..rows * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.4)).collect();
+        let up_h: Vec<Bf16> = (0..out_dim * rk).map(|_| Bf16::from_f32(rng.next_normal_f32() * 0.2)).collect();
+        let mut d_dy = GpuBuf::alloc_bf16(rows * out_dim).unwrap();
+        let mut d_h = GpuBuf::alloc_bf16(rows * rk).unwrap();
+        let mut d_up = GpuBuf::alloc_bf16(out_dim * rk).unwrap();
+        let mut d_dh = GpuBuf::alloc_bf16(rows * rk).unwrap();
+        d_dy.copy_from_bf16(&dy_h).unwrap();
+        d_h.copy_from_bf16(&h_h).unwrap();
+        d_up.copy_from_bf16(&up_h).unwrap();
+
+        let sel = unsafe {
+            dev.lora_bwd_autotune_select_strided(
+                d_dy.as_bf16_ptr(), out_dim as i64,
+                d_h.as_bf16_ptr(), rk as i64,
+                d_up.as_bf16_ptr(),
+                d_dh.as_bf16_mut_ptr(), rk as i64,
+                rows as i32, out_dim as i32, 1.0, true,
+            ).unwrap()
+        };
+        assert!(sel == -1 || (1..=16).contains(&sel), "invalid autotune mode {sel}");
+        let cached = dev.lora_bwd_autotune_query(rows as i32, out_dim as i32).unwrap();
+        assert_eq!(cached, Some(sel), "query mismatch for ({rows},{out_dim})");
+        eprintln!("[lora_bwd_autotune] shape=({rows},{out_dim}) -> mode={sel}");
+    }
+}
+
+#[test]
+fn test_fa2_alignment_and_stride_guards_reject_invalid() {
+    let dev = CudaDevice::init(0).expect("cuda init");
+    let nh = 2usize;
+    let seq = 16usize;
+    let hd = 128usize;
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let elems = seq * nh * hd + 16;
+
+    let d_q = GpuBuf::alloc_bf16(elems).unwrap();
+    let d_k = GpuBuf::alloc_bf16(elems).unwrap();
+    let d_v = GpuBuf::alloc_bf16(elems).unwrap();
+    let d_do = GpuBuf::alloc_bf16(elems).unwrap();
+    let mut d_out = GpuBuf::alloc_bf16(elems).unwrap();
+    let mut d_lse = GpuBuf::alloc_f32(nh * seq).unwrap();
+    let mut d_dot = GpuBuf::alloc_f32(nh * seq).unwrap();
+    let mut d_dq_acc = GpuBuf::alloc_f32(elems).unwrap();
+    let mut d_dq = GpuBuf::alloc_bf16(elems).unwrap();
+    let mut d_dk = GpuBuf::alloc_bf16(elems).unwrap();
+    let mut d_dv = GpuBuf::alloc_bf16(elems).unwrap();
+
+    unsafe {
+        // Misaligned pointer for cp.async 16B load must fail cleanly with Err.
+        let r_fwd_mis = dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr().add(1),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr(),
+            d_out.as_bf16_mut_ptr(),
+            d_lse.as_f32_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(r_fwd_mis.is_err(), "expected misaligned fwd q to fail");
+
+        // Invalid non-multiple-of-8 stride and undersized stride must fail cleanly.
+        let r_fwd_bad_s = dev.flash_attn_fwd_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr(),
+            d_out.as_bf16_mut_ptr(),
+            d_lse.as_f32_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            (nh * hd - 8) as i64,
+            0,
+            0,
+            0,
+        );
+        assert!(r_fwd_bad_s.is_err(), "expected undersized fwd stride to fail");
+
+        let r_2k_mis = dev.flash_attn_bwd_2kernel_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr().add(1),
+            d_out.as_bf16_ptr(),
+            d_do.as_bf16_ptr(),
+            d_lse.as_f32_ptr(),
+            d_dot.as_f32_mut_ptr(),
+            d_dq.as_bf16_mut_ptr(),
+            d_dk.as_bf16_mut_ptr(),
+            d_dv.as_bf16_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(r_2k_mis.is_err(), "expected misaligned 2k bwd v to fail");
+
+        let r_2k_stride = dev.flash_attn_bwd_2kernel_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr(),
+            d_out.as_bf16_ptr(),
+            d_do.as_bf16_ptr(),
+            d_lse.as_f32_ptr(),
+            d_dot.as_f32_mut_ptr(),
+            d_dq.as_bf16_mut_ptr(),
+            d_dk.as_bf16_mut_ptr(),
+            d_dv.as_bf16_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            (nh * hd + 4) as i64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+        assert!(r_2k_stride.is_err(), "expected non-8-aligned v_row_stride to fail");
+
+        let r_1k_mis = dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr(),
+            d_out.as_bf16_ptr(),
+            d_do.as_bf16_ptr().add(2),
+            d_lse.as_f32_ptr(),
+            d_dot.as_f32_mut_ptr(),
+            d_dq_acc.as_f32_mut_ptr(),
+            d_dq.as_bf16_mut_ptr(),
+            d_dk.as_bf16_mut_ptr(),
+            d_dv.as_bf16_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            0,
+            0,
+            0,
+            0,
+            2,
+        );
+        assert!(r_1k_mis.is_err(), "expected misaligned 1k bwd d_out to fail");
+
+        let r_1k_dq_s = dev.flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+            d_q.as_bf16_ptr(),
+            d_k.as_bf16_ptr(),
+            d_v.as_bf16_ptr(),
+            d_out.as_bf16_ptr(),
+            d_do.as_bf16_ptr(),
+            d_lse.as_f32_ptr(),
+            d_dot.as_f32_mut_ptr(),
+            d_dq_acc.as_f32_mut_ptr(),
+            d_dq.as_bf16_mut_ptr(),
+            d_dk.as_bf16_mut_ptr(),
+            d_dv.as_bf16_mut_ptr(),
+            nh as i32,
+            seq as i32,
+            seq as i32,
+            scale,
+            0,
+            (nh * hd + 2) as i64,
+            0,
+            0,
+            2,
+        );
+        assert!(r_1k_dq_s.is_err(), "expected non-4-aligned dq_row_stride to fail");
+    }
+}
 

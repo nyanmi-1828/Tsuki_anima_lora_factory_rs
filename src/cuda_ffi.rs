@@ -606,6 +606,52 @@ extern "C" {
         grad_clip_scale: f32,
     ) -> i32;
     fn tsuki_copy_bf16_batch(descs: *const TsukiCopyDesc, count: i32, max_len: i64) -> i32;
+    fn tsuki_lora_bwd_grad_up_and_dh_bf16_r32_strided(
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        grad_up: *mut f32,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+    ) -> i32;
+    fn tsuki_lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided(
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        grad_up: *mut f32,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        split_n: i32,
+    ) -> i32;
+    fn tsuki_lora_bwd_autotune_query(
+        rows: i32,
+        out_dim: i32,
+        out_cached: *mut i32,
+    ) -> i32;
+    fn tsuki_lora_bwd_autotune_select_strided(
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        verbose: i32,
+        out_mode: *mut i32,
+    ) -> i32;
     fn tsuki_muon_momentum_f32(
         g: *const f32,
         mom: *mut f32,
@@ -654,6 +700,44 @@ extern "C" {
         target_norm: f64,
         eps: f64,
         apply_flag: *const i32,
+    ) -> i32;
+    fn tsuki_flash_attn_fwd_variant_strided_bf16_d128(
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *mut u16,
+        lse_out: *mut f32,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        variant: i32,
+    ) -> i32;
+    fn tsuki_flash_attn_capability_flags(out_flags: *mut i32) -> i32;
+    fn tsuki_flash_attn_fwd_autotune_query(
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        out_cached: *mut i32,
+    ) -> i32;
+    fn tsuki_flash_attn_fwd_autotune_select_strided(
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *mut u16,
+        lse_out: *mut f32,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        verbose: i32,
+        out_mode: *mut i32,
     ) -> i32;
     fn tsuki_flash_attn_fwd_strided_bf16_d128(
         q: *const u16,
@@ -773,6 +857,28 @@ extern "C" {
         seq_q: i32,
         seq_kv: i32,
         scale: f32,
+    ) -> i32;
+    fn tsuki_flash_attn_bwd_1kernel_variant_strided_bf16_d128(
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *const u16,
+        d_out: *const u16,
+        lse: *const f32,
+        d_dot_tmp: *mut f32,
+        dq_accum_tmp: *mut f32,
+        dq: *mut u16,
+        dk: *mut u16,
+        dv: *mut u16,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        v_row_stride: i64,
+        dq_row_stride: i64,
+        dk_row_stride: i64,
+        dv_row_stride: i64,
+        variant: i32,
     ) -> i32;
     fn tsuki_flash_attn_bwd_1kernel_strided_bf16_d128(
         q: *const u16,
@@ -1810,6 +1916,98 @@ impl CudaDevice {
         check_rc(rc, "tsuki_gemm_bf16_f32out_strided")
     }
 
+    /// Computes `grad_up += grad_scale * dy^T @ h` (FP32) and `dh = dy @ up` (BF16) in 1 fused pass for `rank == 32`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_bwd_grad_up_and_dh_bf16_r32_strided_raw(
+        &self,
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        grad_up: *mut f32,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+    ) -> Result<(), String> {
+        let rc = tsuki_lora_bwd_grad_up_and_dh_bf16_r32_strided(
+            dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld, rows, out_dim, grad_scale,
+        );
+        check_rc(rc, "tsuki_lora_bwd_grad_up_and_dh_bf16_r32_strided")
+    }
+
+    /// Computes `grad_up += grad_scale * dy^T @ h` (FP32) and `dh = dy @ up` (BF16) for `rank == 32` using a 2D `split_n` grid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided_raw(
+        &self,
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        grad_up: *mut f32,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        split_n: i32,
+    ) -> Result<(), String> {
+        let rc = tsuki_lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided(
+            dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld, rows, out_dim, grad_scale, split_n,
+        );
+        check_rc(rc, "tsuki_lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided")
+    }
+
+    /// Queries cached LoRA backward autotune decision (`Some(-1)` = cuBLAS, `Some(split_n >= 1)` = fused split-N, `None` = uncached).
+    pub fn lora_bwd_autotune_query(
+        &self,
+        rows: i32,
+        out_dim: i32,
+    ) -> Result<Option<i32>, String> {
+        let mut cached: i32 = 0;
+        let rc = unsafe { tsuki_lora_bwd_autotune_query(rows, out_dim, &mut cached) };
+        check_rc(rc, "tsuki_lora_bwd_autotune_query")?;
+        Ok(if cached == 0 { None } else { Some(cached) })
+    }
+
+    /// Benchmarks cuBLAS 2-GEMM vs fused split-N candidates for `(rows, out_dim)` and returns `-1` (cuBLAS) or `split_n >= 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_bwd_autotune_select_strided(
+        &self,
+        dy: *const u16,
+        dy_ld: i64,
+        h: *const u16,
+        h_ld: i64,
+        up: *const u16,
+        dh: *mut u16,
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        verbose: bool,
+    ) -> Result<i32, String> {
+        let mut mode: i32 = -1;
+        let rc = tsuki_lora_bwd_autotune_select_strided(
+            dy,
+            dy_ld,
+            h,
+            h_ld,
+            up,
+            dh,
+            dh_ld,
+            rows,
+            out_dim,
+            grad_scale,
+            if verbose { 1 } else { 0 },
+            &mut mode,
+        );
+        check_rc(rc, "tsuki_lora_bwd_autotune_select_strided")?;
+        Ok(mode)
+    }
+
     pub unsafe fn gemm_strided_batched_bf16_f32out_raw(
         &self,
         a: *const u16,
@@ -2358,6 +2556,106 @@ impl CudaDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn flash_attn_fwd_variant_strided_bf16_d128_raw(
+        &self,
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *mut u16,
+        lse_out: *mut f32,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        variant: i32,
+    ) -> Result<(), String> {
+        let rc = tsuki_flash_attn_fwd_variant_strided_bf16_d128(
+            q,
+            k,
+            v,
+            out,
+            lse_out,
+            n_heads,
+            seq_q,
+            seq_kv,
+            scale,
+            q_row_stride,
+            k_row_stride,
+            v_row_stride,
+            variant,
+        );
+        check_rc(rc, "tsuki_flash_attn_fwd_variant_strided_bf16_d128")
+    }
+
+    pub const FA_CAP_BWD_2K_B128: u32 = 1;
+    pub const FA_CAP_BWD_2K_B32Q64: u32 = 2;
+    pub const FA_CAP_FWD_B128: u32 = 4;
+    pub const FA_CAP_BWD_1K_B128Q32: u32 = 8;
+
+    pub fn flash_attn_capability_flags(&self) -> Result<u32, String> {
+        let mut flags: i32 = 0;
+        let rc = unsafe { tsuki_flash_attn_capability_flags(&mut flags) };
+        check_rc(rc, "tsuki_flash_attn_capability_flags")?;
+        Ok(flags as u32)
+    }
+
+    pub fn flash_attn_fwd_autotune_query(
+        &self,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+    ) -> Result<Option<u8>, String> {
+        let mut cached: i32 = 0;
+        let rc = unsafe { tsuki_flash_attn_fwd_autotune_query(n_heads, seq_q, seq_kv, &mut cached) };
+        check_rc(rc, "tsuki_flash_attn_fwd_autotune_query")?;
+        Ok(match cached {
+            1..=2 => Some(cached as u8),
+            _ => None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn flash_attn_fwd_autotune_select_strided(
+        &self,
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *mut u16,
+        lse_out: *mut f32,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        q_row_stride: i64,
+        k_row_stride: i64,
+        v_row_stride: i64,
+        verbose: bool,
+    ) -> Result<u8, String> {
+        let mut mode: i32 = 1;
+        let rc = tsuki_flash_attn_fwd_autotune_select_strided(
+            q,
+            k,
+            v,
+            out,
+            lse_out,
+            n_heads,
+            seq_q,
+            seq_kv,
+            scale,
+            q_row_stride,
+            k_row_stride,
+            v_row_stride,
+            if verbose { 1 } else { 0 },
+            &mut mode,
+        );
+        check_rc(rc, "tsuki_flash_attn_fwd_autotune_select_strided")?;
+        Ok(mode as u8)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn flash_attn_fwd_strided_bf16_d128_raw(
         &self,
         q: *const u16,
@@ -2639,6 +2937,55 @@ impl CudaDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn flash_attn_bwd_1kernel_variant_strided_bf16_d128_raw(
+        &self,
+        q: *const u16,
+        k: *const u16,
+        v: *const u16,
+        out: *const u16,
+        d_out: *const u16,
+        lse: *const f32,
+        d_dot_tmp: *mut f32,
+        dq_accum_tmp: *mut f32,
+        dq: *mut u16,
+        dk: *mut u16,
+        dv: *mut u16,
+        n_heads: i32,
+        seq_q: i32,
+        seq_kv: i32,
+        scale: f32,
+        v_row_stride: i64,
+        dq_row_stride: i64,
+        dk_row_stride: i64,
+        dv_row_stride: i64,
+        variant: i32,
+    ) -> Result<(), String> {
+        let rc = tsuki_flash_attn_bwd_1kernel_variant_strided_bf16_d128(
+            q,
+            k,
+            v,
+            out,
+            d_out,
+            lse,
+            d_dot_tmp,
+            dq_accum_tmp,
+            dq,
+            dk,
+            dv,
+            n_heads,
+            seq_q,
+            seq_kv,
+            scale,
+            v_row_stride,
+            dq_row_stride,
+            dk_row_stride,
+            dv_row_stride,
+            variant,
+        );
+        check_rc(rc, "tsuki_flash_attn_bwd_1kernel_variant_strided_bf16_d128")
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn flash_attn_bwd_1kernel_strided_bf16_d128_raw(
         &self,
         q: *const u16,
@@ -2785,7 +3132,7 @@ impl CudaDevice {
     }
 
     /// Queries the per-shape FA2 backward autotuner cache:
-    /// `None` = uncached, `Some(1)` = 1kernel, `Some(2..=7)` = 2-kernel `(dKV, dQ)` pairs.
+    /// `None` = uncached, `Some(1 | 8 | 9)` = 1-kernel variants, `Some(2..=7)` = 2-kernel `(dKV, dQ)` pairs.
     pub fn flash_attn_bwd_autotune_query(
         &self,
         n_heads: i32,
@@ -2796,7 +3143,7 @@ impl CudaDevice {
         let rc = unsafe { tsuki_flash_attn_bwd_autotune_query(n_heads, seq_q, seq_kv, &mut cached) };
         check_rc(rc, "tsuki_flash_attn_bwd_autotune_query")?;
         Ok(match cached {
-            1..=7 => Some(cached as u8),
+            1..=9 => Some(cached as u8),
             _ => None,
         })
     }
