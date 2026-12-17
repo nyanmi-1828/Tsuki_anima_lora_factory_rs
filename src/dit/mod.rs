@@ -2443,6 +2443,7 @@ impl AnimaDiT {
         d_sa_attn_lhd_ptr: *mut u16,
         d_sa_lse_ptr: *mut f32,
         d_x1_ptr: *mut u16,
+        skip_initial_ln: bool,
         next_ca_ln: Option<(*const u16, *mut u16)>,
         h_cache: BlockHCachePtrs,
     ) -> Result<(), String> {
@@ -2455,18 +2456,18 @@ impl AnimaDiT {
         let hd_i = DIT_HEAD_DIM as i32;
 
         let sa_tmp = scope.child()?;
-        let d_mod_mid = sa_tmp.alloc_bf16(t_frames * DIT_ADALN_LORA_DIM)?;
-        compute_adaln_mod_ptr(
-            dev,
-            t_frames,
-            3,
-            d_t_emb_silu,
-            d_adaln_lora,
-            &blk.adaln_sa,
-            d_mod_mid.as_bf16_mut_ptr(),
-            d_mod_sa_ptr,
-        )?;
-        {
+        if !skip_initial_ln {
+            let d_mod_mid = sa_tmp.alloc_bf16(t_frames * DIT_ADALN_LORA_DIM)?;
+            compute_adaln_mod_ptr(
+                dev,
+                t_frames,
+                3,
+                d_t_emb_silu,
+                d_adaln_lora,
+                &blk.adaln_sa,
+                d_mod_mid.as_bf16_mut_ptr(),
+                d_mod_sa_ptr,
+            )?;
             let _prof = ProfileScope::enter(ProfileCat::LayerNormAdaln);
             dev.layernorm_adaln_bf16_raw(
                 d_x0_ptr,
@@ -2838,6 +2839,7 @@ impl AnimaDiT {
         d_norm_mlp_ptr: *mut u16,
         d_z1_ptr: *mut u16,
         precomputed_mod_mlp: Option<*const u16>,
+        next_sa_ln: Option<(*const u16, *mut u16)>,
         h_cache: BlockHCachePtrs,
         cached_h1_out: Option<*mut u16>,
     ) -> Result<(), String> {
@@ -2926,18 +2928,37 @@ impl AnimaDiT {
             DIT_DIM,
             h_cache.single_ptr(LoraTargetKind::MlpLayer2),
         )?;
-        let _prof = ProfileScope::enter(ProfileCat::GatedElem);
-        dev.gated_residual_add_out_bf16_raw(
-            d_x_in_ptr,
-            d_mlp_out.as_bf16_ptr(),
-            d_mod_ptr,
-            d_x_out_ptr,
-            l_i,
-            dim_i,
-            tpf_i,
-            mod3_stride,
-            (2 * DIT_DIM) as i32,
-        )
+        if let Some((d_next_mod_sa_ptr, d_next_norm_sa_ptr)) = next_sa_ln {
+            let _prof = ProfileScope::enter(ProfileCat::LayerNormAdaln);
+            dev.gated_residual_add_layernorm_adaln_bf16_raw(
+                d_x_in_ptr,
+                d_mlp_out.as_bf16_ptr(),
+                d_mod_ptr,
+                d_next_mod_sa_ptr,
+                d_x_out_ptr,
+                d_next_norm_sa_ptr,
+                l_i,
+                dim_i,
+                tpf_i,
+                mod3_stride,
+                (2 * DIT_DIM) as i32,
+                mod3_stride,
+                DIT_EPS,
+            )
+        } else {
+            let _prof = ProfileScope::enter(ProfileCat::GatedElem);
+            dev.gated_residual_add_out_bf16_raw(
+                d_x_in_ptr,
+                d_mlp_out.as_bf16_ptr(),
+                d_mod_ptr,
+                d_x_out_ptr,
+                l_i,
+                dim_i,
+                tpf_i,
+                mod3_stride,
+                (2 * DIT_DIM) as i32,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3732,7 +3753,34 @@ impl AnimaDiT {
                         && matches!(ws.d_block_caches[i + 1], BlockCacheSlot::Full { .. })
                 })
                 .collect();
+            let next_sa_fat_ln: Vec<Option<(*mut u16, *mut u16)>> = (0..num_blocks)
+                .map(|i| {
+                    if i + 1 < num_blocks
+                        && matches!(
+                            ws.d_block_caches[i],
+                            BlockCacheSlot::Full { fat: Some(_), .. }
+                        )
+                    {
+                        if let BlockCacheSlot::Full {
+                            d_mod_sa,
+                            fat: Some(fat),
+                            ..
+                        } = &ws.d_block_caches[i + 1]
+                        {
+                            Some((
+                                d_mod_sa.as_ptr() as *mut u16,
+                                fat.d_norm_sa.as_ptr() as *mut u16,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let mut x_already_in_block_input = false;
+            let mut sa_ln_precomputed = false;
             for blk_idx in 0..num_blocks {
                 if !x_already_in_block_input {
                     let _prof = ProfileScope::enter(ProfileCat::D2dCopy);
@@ -3750,6 +3798,7 @@ impl AnimaDiT {
                 match &mut ws.d_block_caches[blk_idx] {
                     BlockCacheSlot::InputOnly => {
                         x_already_in_block_input = false;
+                        sa_ln_precomputed = false;
                         let fwd_spec = mode.eval_spec();
                         self.forward_block_with_lora(
                             dev,
@@ -3771,6 +3820,7 @@ impl AnimaDiT {
                     }
                     BlockCacheSlot::MlpOnly { d_norm_mlp, d_z1 } => {
                         x_already_in_block_input = false;
+                        sa_ln_precomputed = false;
                         let fwd_spec = mode.eval_spec();
                         let blk = &self.blocks[blk_idx];
                         self.run_sublayer_sa_fwd(
@@ -3822,6 +3872,7 @@ impl AnimaDiT {
                                 d_norm_mlp.as_bf16_mut_ptr(),
                                 d_z1.as_bf16_mut_ptr(),
                                 None,
+                                None,
                                 blk_h_ptrs[blk_idx],
                                 blk_mlp_h1_ptrs[blk_idx],
                             )?;
@@ -3854,7 +3905,43 @@ impl AnimaDiT {
                             ws.d_x.as_bf16_mut_ptr()
                         };
                         if let Some(fat) = fat {
+                            let skip_sa_ln = sa_ln_precomputed;
+                            let next_sa_ln_opt = if let Some((next_mod_sa_ptr, next_norm_sa_ptr)) =
+                                next_sa_fat_ln[blk_idx]
                             {
+                                let d_mod_mid = tmp_scope.alloc_bf16(t_frames * DIT_ADALN_LORA_DIM)?;
+                                compute_adaln_mod_ptr(
+                                    dev,
+                                    t_frames,
+                                    3,
+                                    &ws.d_t_emb_silu,
+                                    &ws.d_adaln_lora,
+                                    &self.blocks[blk_idx + 1].adaln_sa,
+                                    d_mod_mid.as_bf16_mut_ptr(),
+                                    next_mod_sa_ptr,
+                                )?;
+                                compute_adaln_mod_ptr(
+                                    dev,
+                                    t_frames,
+                                    3,
+                                    &ws.d_t_emb_silu,
+                                    &ws.d_adaln_lora,
+                                    &blk.adaln_ca,
+                                    d_mod_mid.as_bf16_mut_ptr(),
+                                    d_mod_ca.as_bf16_mut_ptr(),
+                                )?;
+                                compute_adaln_mod_ptr(
+                                    dev,
+                                    t_frames,
+                                    3,
+                                    &ws.d_t_emb_silu,
+                                    &ws.d_adaln_lora,
+                                    &blk.adaln_mlp,
+                                    d_mod_mid.as_bf16_mut_ptr(),
+                                    d_mod_mlp.as_bf16_mut_ptr(),
+                                )?;
+                                Some((next_mod_sa_ptr as *const u16, next_norm_sa_ptr))
+                            } else {
                                 let d_mod_mid = tmp_scope.alloc_bf16(t_frames * DIT_ADALN_LORA_DIM)?;
                                 compute_adaln_mod_ptr(
                                     dev,
@@ -3876,7 +3963,8 @@ impl AnimaDiT {
                                     d_mod_mid.as_bf16_mut_ptr(),
                                     d_mod_mlp.as_bf16_mut_ptr(),
                                 )?;
-                            }
+                                None
+                            };
                             unsafe {
                                 self.run_sublayer_sa_fwd_to_raw(
                                     dev,
@@ -3900,6 +3988,7 @@ impl AnimaDiT {
                                     d_sa_attn_lhd.as_bf16_mut_ptr(),
                                     d_sa_lse.as_f32_mut_ptr(),
                                     d_x1.as_bf16_mut_ptr(),
+                                    skip_sa_ln,
                                     Some((d_mod_ca.as_bf16_ptr(), fat.d_norm_ca.as_bf16_mut_ptr())),
                                     blk_h_ptrs[blk_idx],
                                 )?;
@@ -3946,10 +4035,12 @@ impl AnimaDiT {
                                     fat.d_norm_mlp.as_bf16_mut_ptr(),
                                     d_z1.as_bf16_mut_ptr(),
                                     Some(d_mod_mlp.as_bf16_ptr()),
+                                    next_sa_ln_opt,
                                     blk_h_ptrs[blk_idx],
                                     blk_mlp_h1_ptrs[blk_idx],
                                 )?;
                             }
+                            sa_ln_precomputed = next_sa_ln_opt.is_some();
                         } else {
                             let d_norm_a = tmp_scope.alloc_bf16(l * DIT_DIM)?;
                             {
@@ -4006,6 +4097,7 @@ impl AnimaDiT {
                                             d_sa_attn_lhd.as_bf16_mut_ptr(),
                                             d_sa_lse.as_f32_mut_ptr(),
                                             d_x1.as_bf16_mut_ptr(),
+                                            false,
                                             Some((d_mod_ca.as_bf16_ptr(), d_norm_b.as_bf16_mut_ptr())),
                                             blk_h_ptrs[blk_idx],
                                         )?;
@@ -4063,10 +4155,12 @@ impl AnimaDiT {
                                     d_norm_a.as_bf16_mut_ptr(),
                                     d_z1.as_bf16_mut_ptr(),
                                     Some(d_mod_mlp.as_bf16_ptr()),
+                                    None,
                                     blk_h_ptrs[blk_idx],
                                     blk_mlp_h1_ptrs[blk_idx],
                                 )?;
                             }
+                            sa_ln_precomputed = false;
                         }
                     }
                 }
@@ -4525,6 +4619,7 @@ impl AnimaDiT {
                                     d_sa_attn_lhd.as_bf16_mut_ptr(),
                                     d_sa_lse.as_f32_mut_ptr(),
                                     d_x1.as_bf16_mut_ptr(),
+                                    false,
                                     None,
                                     BlockHCachePtrs::default(),
                                 )?;
@@ -4687,6 +4782,7 @@ impl AnimaDiT {
                                 d_sa_attn_lhd.as_bf16_mut_ptr(),
                                 d_sa_lse.as_f32_mut_ptr(),
                                 d_x1.as_bf16_mut_ptr(),
+                                false,
                                 None,
                                 BlockHCachePtrs::default(),
                             )?;

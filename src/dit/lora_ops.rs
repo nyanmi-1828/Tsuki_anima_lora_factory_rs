@@ -223,6 +223,136 @@ pub(super) unsafe fn lora_bwd_grad_up_and_dh_strided(
     )
 }
 
+/// Computes `grad_up[g] += grad_scale * dy[g]^T @ h[g]` and `dh[g] = dy[g] @ up[g]` for a `K`-way (`2` or `3`) group,
+/// launching one grouped CUDA kernel when autotuned & eligible, or falling back per item to cuBLAS.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn lora_bwd_grad_up_and_dh_group_strided<const K: usize>(
+    dev: &CudaDevice,
+    dy: [*const u16; K],
+    dy_ld: usize,
+    h: [*const u16; K],
+    h_ld: usize,
+    up: [*const u16; K],
+    grad_up: [*mut f32; K],
+    dh: [*mut u16; K],
+    dh_ld: usize,
+    rows: usize,
+    out_dim: usize,
+    rank: usize,
+    grad_scale: f32,
+) -> Result<(), String> {
+    let mode = lora_fused_bwd_mode();
+    let mut no_alias = true;
+    for i in 0..K {
+        if ((dy[i] as usize) & 15) != 0
+            || ((h[i] as usize) & 15) != 0
+            || ((up[i] as usize) & 15) != 0
+            || ((dh[i] as usize) & 15) != 0
+        {
+            no_alias = false;
+            break;
+        }
+        for j in 0..K {
+            if (dh[i] as *const u16) == dy[j]
+                || (dh[i] as *const u16) == h[j]
+                || (dh[i] as *const u16) == up[j]
+                || (i != j && dh[i] == dh[j])
+            {
+                no_alias = false;
+                break;
+            }
+        }
+    }
+    let eligible = !matches!(mode, LoraFusedBwdMode::Off)
+        && K <= 3
+        && K > 0
+        && rank == 32
+        && rows >= 64
+        && (out_dim % 64) == 0
+        && out_dim > 0
+        && (dy_ld & 7) == 0
+        && (h_ld & 7) == 0
+        && (dh_ld & 7) == 0
+        && no_alias;
+    if eligible {
+        let chosen_split = match mode {
+            LoraFusedBwdMode::ForceSplit(sp) => sp,
+            LoraFusedBwdMode::Auto => {
+                match dev.lora_bwd_group_autotune_query(K as i32, rows as i32, out_dim as i32)? {
+                    Some(sel) => sel,
+                    None => {
+                        let verbose = dev.profile_is_enabled()
+                            || std::env::var_os("TSUKI_LORA_BWD_VERBOSE").is_some();
+                        dev.lora_bwd_group_autotune_select_strided(
+                            &dy,
+                            dy_ld as i64,
+                            &h,
+                            h_ld as i64,
+                            &up,
+                            &dh,
+                            dh_ld as i64,
+                            rows as i32,
+                            out_dim as i32,
+                            grad_scale,
+                            verbose,
+                        )?
+                    }
+                }
+            }
+            LoraFusedBwdMode::Off => -1,
+        };
+        if chosen_split > 0 {
+            return dev.lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided_raw(
+                &dy,
+                dy_ld as i64,
+                &h,
+                h_ld as i64,
+                &up,
+                &grad_up,
+                &dh,
+                dh_ld as i64,
+                rows as i32,
+                out_dim as i32,
+                grad_scale,
+                chosen_split,
+            );
+        }
+    }
+    for i in 0..K {
+        dev.gemm_bf16_f32out_strided_raw(
+            dy[i],
+            dy_ld as i32,
+            h[i],
+            h_ld as i32,
+            grad_up[i],
+            rank as i32,
+            out_dim as i32,
+            rank as i32,
+            rows as i32,
+            true,
+            false,
+            grad_scale,
+            1.0,
+        )?;
+        dev.gemm_bf16_strided_raw(
+            rows as i32,
+            rank as i32,
+            out_dim as i32,
+            dy[i],
+            dy_ld as i32,
+            false,
+            up[i],
+            rank as i32,
+            false,
+            dh[i],
+            dh_ld as i32,
+            1.0,
+            0.0,
+        )?;
+    }
+    Ok(())
+}
+
 /// Computes `y_bf16 = x_bf16 @ w_base^T` and adds scaled `outer` + sparse `overlay` adapters when active.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn linear_eval_forward(
@@ -1224,26 +1354,31 @@ pub(super) unsafe fn bwd_sa_qkv_mode(
                     let d_dh_qkv = sub.alloc_bf16(rows * 3 * r)?;
                     {
                         let _prof = ProfileScope::enter(ProfileCat::LoraGemm);
+                        let mut up_ptrs = [std::ptr::null(); 3];
+                        let mut gu_ptrs = [std::ptr::null_mut(); 3];
                         for (i, &kind) in KINDS.iter().enumerate() {
                             let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
-                            let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
-                            let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                            lora_bwd_grad_up_and_dh_strided(
-                                dev,
-                                dy_ptrs[i],
-                                out_dim,
-                                h_qkv_ptr.add(i * r),
-                                3 * r,
-                                up_bf16_ptr,
-                                grad_up_ptr,
-                                d_dh_qkv.as_bf16_mut_ptr().add(i * r),
-                                3 * r,
-                                rows,
-                                out_dim,
-                                r,
-                                *grad_scale,
-                            )?;
+                            up_ptrs[i] = lp.up_bf16.as_bf16_ptr();
+                            gu_ptrs[i] = lp.grad_up.as_f32_mut_ptr();
                         }
+                        let h_ptrs = [h_qkv_ptr, h_qkv_ptr.add(r), h_qkv_ptr.add(2 * r)];
+                        let dh_base = d_dh_qkv.as_bf16_mut_ptr();
+                        let dh_ptrs = [dh_base, dh_base.add(r), dh_base.add(2 * r)];
+                        lora_bwd_grad_up_and_dh_group_strided(
+                            dev,
+                            dy_ptrs,
+                            out_dim,
+                            h_ptrs,
+                            3 * r,
+                            up_ptrs,
+                            gu_ptrs,
+                            dh_ptrs,
+                            3 * r,
+                            rows,
+                            out_dim,
+                            r,
+                            *grad_scale,
+                        )?;
                         let d_grad_down_qkv = sub.alloc_f32(3 * r * in_dim)?;
                         dev.gemm_bf16_f32out_raw(
                             d_dh_qkv.as_bf16_ptr(),
@@ -2050,26 +2185,32 @@ pub(super) unsafe fn bwd_sa_qkv_fused_mode(
                     let d_dh_qkv = sub.alloc_bf16(rows * 3 * r)?;
                     {
                         let _prof = ProfileScope::enter(ProfileCat::LoraGemm);
+                        let mut up_ptrs = [std::ptr::null(); 3];
+                        let mut gu_ptrs = [std::ptr::null_mut(); 3];
                         for (i, &kind) in KINDS.iter().enumerate() {
                             let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
-                            let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
-                            let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                            lora_bwd_grad_up_and_dh_strided(
-                                dev,
-                                dy_qkv.add(i * out_dim),
-                                dy_ld as usize,
-                                h_qkv_ptr.add(i * r),
-                                3 * r,
-                                up_bf16_ptr,
-                                grad_up_ptr,
-                                d_dh_qkv.as_bf16_mut_ptr().add(i * r),
-                                3 * r,
-                                rows,
-                                out_dim,
-                                r,
-                                *grad_scale,
-                            )?;
+                            up_ptrs[i] = lp.up_bf16.as_bf16_ptr();
+                            gu_ptrs[i] = lp.grad_up.as_f32_mut_ptr();
                         }
+                        let dy_ptrs = [dy_qkv, dy_qkv.add(out_dim), dy_qkv.add(2 * out_dim)];
+                        let h_ptrs = [h_qkv_ptr, h_qkv_ptr.add(r), h_qkv_ptr.add(2 * r)];
+                        let dh_base = d_dh_qkv.as_bf16_mut_ptr();
+                        let dh_ptrs = [dh_base, dh_base.add(r), dh_base.add(2 * r)];
+                        lora_bwd_grad_up_and_dh_group_strided(
+                            dev,
+                            dy_ptrs,
+                            dy_ld as usize,
+                            h_ptrs,
+                            3 * r,
+                            up_ptrs,
+                            gu_ptrs,
+                            dh_ptrs,
+                            3 * r,
+                            rows,
+                            out_dim,
+                            r,
+                            *grad_scale,
+                        )?;
                         let d_grad_down_qkv = sub.alloc_f32(3 * r * in_dim)?;
                         dev.gemm_bf16_f32out_raw(
                             d_dh_qkv.as_bf16_ptr(),
@@ -2445,26 +2586,31 @@ pub(super) unsafe fn bwd_ca_kv_mode(
                     };
                     let d_dh_kv = sub.alloc_bf16(rows * 2 * r)?;
                     let _prof = ProfileScope::enter(ProfileCat::LoraGemm);
+                    let mut up_ptrs = [std::ptr::null(); 2];
+                    let mut gu_ptrs = [std::ptr::null_mut(); 2];
                     for (i, &kind) in KINDS.iter().enumerate() {
                         let lp = trainable.pair_mut_preserving_bf16(blk_idx, kind);
-                        let up_bf16_ptr = lp.up_bf16.as_bf16_ptr();
-                        let grad_up_ptr = lp.grad_up.as_f32_mut_ptr();
-                        lora_bwd_grad_up_and_dh_strided(
-                            dev,
-                            dy_ptrs[i],
-                            out_dim,
-                            h_kv_ptr.add(i * r),
-                            2 * r,
-                            up_bf16_ptr,
-                            grad_up_ptr,
-                            d_dh_kv.as_bf16_mut_ptr().add(i * r),
-                            2 * r,
-                            rows,
-                            out_dim,
-                            r,
-                            *grad_scale,
-                        )?;
+                        up_ptrs[i] = lp.up_bf16.as_bf16_ptr();
+                        gu_ptrs[i] = lp.grad_up.as_f32_mut_ptr();
                     }
+                    let h_ptrs = [h_kv_ptr, h_kv_ptr.add(r)];
+                    let dh_base = d_dh_kv.as_bf16_mut_ptr();
+                    let dh_ptrs = [dh_base, dh_base.add(r)];
+                    lora_bwd_grad_up_and_dh_group_strided(
+                        dev,
+                        dy_ptrs,
+                        out_dim,
+                        h_ptrs,
+                        2 * r,
+                        up_ptrs,
+                        gu_ptrs,
+                        dh_ptrs,
+                        2 * r,
+                        rows,
+                        out_dim,
+                        r,
+                        *grad_scale,
+                    )?;
                     let d_grad_down_kv = sub.alloc_f32(2 * r * in_dim)?;
                     dev.gemm_bf16_f32out_raw(
                         d_dh_kv.as_bf16_ptr(),

@@ -652,6 +652,42 @@ extern "C" {
         verbose: i32,
         out_mode: *mut i32,
     ) -> i32;
+    fn tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided(
+        dy_ptrs: *const *const u16,
+        dy_ld: i64,
+        h_ptrs: *const *const u16,
+        h_ld: i64,
+        up_ptrs: *const *const u16,
+        grad_up_ptrs: *const *mut f32,
+        dh_ptrs: *const *mut u16,
+        dh_ld: i64,
+        group_count: i32,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        split_n: i32,
+    ) -> i32;
+    fn tsuki_lora_bwd_group_autotune_query(
+        group_count: i32,
+        rows: i32,
+        out_dim: i32,
+        out_cached: *mut i32,
+    ) -> i32;
+    fn tsuki_lora_bwd_group_autotune_select_strided(
+        dy_ptrs: *const *const u16,
+        dy_ld: i64,
+        h_ptrs: *const *const u16,
+        h_ld: i64,
+        up_ptrs: *const *const u16,
+        dh_ptrs: *const *mut u16,
+        dh_ld: i64,
+        group_count: i32,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        verbose: i32,
+        out_mode: *mut i32,
+    ) -> i32;
     fn tsuki_muon_momentum_f32(
         g: *const f32,
         mom: *mut f32,
@@ -2005,6 +2041,102 @@ impl CudaDevice {
             &mut mode,
         );
         check_rc(rc, "tsuki_lora_bwd_autotune_select_strided")?;
+        Ok(mode)
+    }
+
+    /// Launches grouped 1-pass `grad_up += grad_scale * dy^T @ h` and `dh = dy @ up` across `group_count` (`1..=3`) projections in a single kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided_raw(
+        &self,
+        dy_ptrs: &[*const u16],
+        dy_ld: i64,
+        h_ptrs: &[*const u16],
+        h_ld: i64,
+        up_ptrs: &[*const u16],
+        grad_up_ptrs: &[*mut f32],
+        dh_ptrs: &[*mut u16],
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        split_n: i32,
+    ) -> Result<(), String> {
+        let g = dy_ptrs.len();
+        if g == 0
+            || g > 3
+            || h_ptrs.len() != g
+            || up_ptrs.len() != g
+            || grad_up_ptrs.len() != g
+            || dh_ptrs.len() != g
+        {
+            return Err("lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided_raw: mismatched or unsupported group count".to_string());
+        }
+        let rc = tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided(
+            dy_ptrs.as_ptr(),
+            dy_ld,
+            h_ptrs.as_ptr(),
+            h_ld,
+            up_ptrs.as_ptr(),
+            grad_up_ptrs.as_ptr(),
+            dh_ptrs.as_ptr(),
+            dh_ld,
+            g as i32,
+            rows,
+            out_dim,
+            grad_scale,
+            split_n,
+        );
+        check_rc(rc, "tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided")
+    }
+
+    pub fn lora_bwd_group_autotune_query(
+        &self,
+        group_count: i32,
+        rows: i32,
+        out_dim: i32,
+    ) -> Result<Option<i32>, String> {
+        let mut cached: i32 = 0;
+        let rc = unsafe { tsuki_lora_bwd_group_autotune_query(group_count, rows, out_dim, &mut cached) };
+        check_rc(rc, "tsuki_lora_bwd_group_autotune_query")?;
+        Ok(if cached == 0 { None } else { Some(cached) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lora_bwd_group_autotune_select_strided(
+        &self,
+        dy_ptrs: &[*const u16],
+        dy_ld: i64,
+        h_ptrs: &[*const u16],
+        h_ld: i64,
+        up_ptrs: &[*const u16],
+        dh_ptrs: &[*mut u16],
+        dh_ld: i64,
+        rows: i32,
+        out_dim: i32,
+        grad_scale: f32,
+        verbose: bool,
+    ) -> Result<i32, String> {
+        let g = dy_ptrs.len();
+        if g == 0 || g > 3 || h_ptrs.len() != g || up_ptrs.len() != g || dh_ptrs.len() != g {
+            return Err("lora_bwd_group_autotune_select_strided: mismatched or unsupported group count".to_string());
+        }
+        let mut mode: i32 = -1;
+        let rc = tsuki_lora_bwd_group_autotune_select_strided(
+            dy_ptrs.as_ptr(),
+            dy_ld,
+            h_ptrs.as_ptr(),
+            h_ld,
+            up_ptrs.as_ptr(),
+            dh_ptrs.as_ptr(),
+            dh_ld,
+            g as i32,
+            rows,
+            out_dim,
+            grad_scale,
+            if verbose { 1 } else { 0 },
+            &mut mode,
+        );
+        check_rc(rc, "tsuki_lora_bwd_group_autotune_select_strided")?;
         Ok(mode)
     }
 

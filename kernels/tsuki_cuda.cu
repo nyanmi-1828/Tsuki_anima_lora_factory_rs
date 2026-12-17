@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -162,6 +163,41 @@ static std::unordered_map<LoraBwdTuneKey, int32_t, LoraBwdTuneKeyHash> s_lora_bw
 static void lora_bwd_tune_cache_clear() {
     std::lock_guard<std::mutex> lk(s_lora_bwd_tune_mu);
     s_lora_bwd_tune_cache.clear();
+}
+
+struct LoraBwdGroupTuneKey {
+    int32_t device_id;
+    int32_t group_count;
+    int32_t rows;
+    int32_t out_dim;
+
+    bool operator==(const LoraBwdGroupTuneKey& o) const {
+        return device_id == o.device_id
+            && group_count == o.group_count
+            && rows == o.rows
+            && out_dim == o.out_dim;
+    }
+};
+
+struct LoraBwdGroupTuneKeyHash {
+    size_t operator()(const LoraBwdGroupTuneKey& key) const {
+        uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(key.device_id)) * 0x9e3779b97f4a7c15ull;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.group_count)) * 0xd6e8feb86659fd93ull;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.rows)) * 0xbf58476d1ce4e5b9ull;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(key.out_dim)) * 0x94d049bb133111ebull;
+        h ^= (h >> 30);
+        h *= 0xbf58476d1ce4e5b9ull;
+        h ^= (h >> 27);
+        return static_cast<size_t>(h);
+    }
+};
+
+static std::mutex s_lora_bwd_group_tune_mu;
+static std::unordered_map<LoraBwdGroupTuneKey, int32_t, LoraBwdGroupTuneKeyHash> s_lora_bwd_group_tune_cache;
+
+static void lora_bwd_group_tune_cache_clear() {
+    std::lock_guard<std::mutex> lk(s_lora_bwd_group_tune_mu);
+    s_lora_bwd_group_tune_cache.clear();
 }
 
 static std::mutex s_lora_splitn_ws_mu;
@@ -957,6 +993,7 @@ void tsuki_cuda_shutdown(void) {
     fa2_bwd_tune_cache_clear();
     fa2_fwd_tune_cache_clear();
     lora_bwd_tune_cache_clear();
+    lora_bwd_group_tune_cache_clear();
     {
         std::lock_guard<std::mutex> lk(s_lora_splitn_ws_mu);
         lora_splitn_ws_free_locked();
@@ -6784,6 +6821,10 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             sD[threadIdx.x] = 0.0f;
         }
     }
+    if constexpr (SEPARATE_DS) {
+        tsuki_cp_async_wait<0>();
+        __syncthreads();
+    }
 
     const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;
     const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
@@ -6847,7 +6888,7 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             }
         }
 
-        if (SEPARATE_DS || step == 0) {
+        if (!SEPARATE_DS && step == 0) {
             tsuki_cp_async_wait<0>();
             __syncthreads();
         }
@@ -6875,7 +6916,9 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             }
         }
 
-        // In-register softmax: st -> P^T, dpt -> dS^T (pre-multiplied by scale)
+        // In-register softmax & immediate BF16x2 packing: P^T -> p_u32, scale * dS^T -> ds_u32
+        uint32_t p_u32[4][2];
+        uint32_t ds_u32[4][2];
         if (full_tile) {
 #pragma unroll
             for (int32_t jt = 0; jt < 4; ++jt) {
@@ -6889,11 +6932,14 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
                 float p1 = exp2f(__fmaf_rn(st[jt][1], scale_log2, nl1));
                 float p2 = exp2f(__fmaf_rn(st[jt][2], scale_log2, nl0));
                 float p3 = exp2f(__fmaf_rn(st[jt][3], scale_log2, nl1));
-                st[jt][0] = p0; st[jt][1] = p1; st[jt][2] = p2; st[jt][3] = p3;
-                dpt[jt][0] = p0 * (dpt[jt][0] - dv0) * scale;
-                dpt[jt][1] = p1 * (dpt[jt][1] - dv1) * scale;
-                dpt[jt][2] = p2 * (dpt[jt][2] - dv0) * scale;
-                dpt[jt][3] = p3 * (dpt[jt][3] - dv1) * scale;
+                float ds0 = p0 * (dpt[jt][0] - dv0) * scale;
+                float ds1 = p1 * (dpt[jt][1] - dv1) * scale;
+                float ds2 = p2 * (dpt[jt][2] - dv0) * scale;
+                float ds3 = p3 * (dpt[jt][3] - dv1) * scale;
+                p_u32[jt][0] = tsuki_pack_bf16x2_f32(p0, p1);
+                p_u32[jt][1] = tsuki_pack_bf16x2_f32(p2, p3);
+                ds_u32[jt][0] = tsuki_pack_bf16x2_f32(ds0, ds1);
+                ds_u32[jt][1] = tsuki_pack_bf16x2_f32(ds2, ds3);
             }
         } else {
 #pragma unroll
@@ -6912,11 +6958,14 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
                 float p1 = v1 ? exp2f(__fmaf_rn(st[jt][1], scale_log2, nl1)) : 0.0f;
                 float p2 = v2 ? exp2f(__fmaf_rn(st[jt][2], scale_log2, nl0)) : 0.0f;
                 float p3 = v3 ? exp2f(__fmaf_rn(st[jt][3], scale_log2, nl1)) : 0.0f;
-                st[jt][0] = p0; st[jt][1] = p1; st[jt][2] = p2; st[jt][3] = p3;
-                dpt[jt][0] = v0 ? (p0 * (dpt[jt][0] - dv0) * scale) : 0.0f;
-                dpt[jt][1] = v1 ? (p1 * (dpt[jt][1] - dv1) * scale) : 0.0f;
-                dpt[jt][2] = v2 ? (p2 * (dpt[jt][2] - dv0) * scale) : 0.0f;
-                dpt[jt][3] = v3 ? (p3 * (dpt[jt][3] - dv1) * scale) : 0.0f;
+                float ds0 = v0 ? (p0 * (dpt[jt][0] - dv0) * scale) : 0.0f;
+                float ds1 = v1 ? (p1 * (dpt[jt][1] - dv1) * scale) : 0.0f;
+                float ds2 = v2 ? (p2 * (dpt[jt][2] - dv0) * scale) : 0.0f;
+                float ds3 = v3 ? (p3 * (dpt[jt][3] - dv1) * scale) : 0.0f;
+                p_u32[jt][0] = tsuki_pack_bf16x2_f32(p0, p1);
+                p_u32[jt][1] = tsuki_pack_bf16x2_f32(p2, p3);
+                ds_u32[jt][0] = tsuki_pack_bf16x2_f32(ds0, ds1);
+                ds_u32[jt][1] = tsuki_pack_bf16x2_f32(ds2, ds3);
             }
         }
 
@@ -6926,10 +6975,10 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             int32_t t0 = k_half * 2;
             int32_t t1 = t0 + 1;
             int32_t do_row = k_half * 16 + ld_trans_row_off;
-            uint32_t pa0 = tsuki_pack_bf16x2_f32(st[t0][0], st[t0][1]);
-            uint32_t pa1 = tsuki_pack_bf16x2_f32(st[t0][2], st[t0][3]);
-            uint32_t pa2 = tsuki_pack_bf16x2_f32(st[t1][0], st[t1][1]);
-            uint32_t pa3 = tsuki_pack_bf16x2_f32(st[t1][2], st[t1][3]);
+            uint32_t pa0 = p_u32[t0][0];
+            uint32_t pa1 = p_u32[t0][1];
+            uint32_t pa2 = p_u32[t1][0];
+            uint32_t pa3 = p_u32[t1][1];
 #pragma unroll
             for (int32_t j = 0; j < 16; j += 2) {
                 uint32_t dob0_0, dob1_0, dob0_1, dob1_1;
@@ -6942,20 +6991,51 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             }
         }
 
-        if (SEPARATE_DS) {
-            // Separate sDS_T lets warps store dS^T immediately after GEMM 3, then share one barrier before sDO(next).
+        if constexpr (SEPARATE_DS) {
+            // Separate sDS_T lets warps store dS^T immediately after GEMM 3 and finish GEMM 4 before one shared barrier.
 #pragma unroll
             for (int32_t jt = 0; jt < 4; ++jt) {
                 int32_t qc0 = jt * 8 + tid * 2;
-                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local0][tsuki_fa_swizzle_col32(kv_local0, qc0)]) =
-                    tsuki_pack_bf16x2_f32(dpt[jt][0], dpt[jt][1]);
-                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local1][tsuki_fa_swizzle_col32(kv_local1, qc0)]) =
-                    tsuki_pack_bf16x2_f32(dpt[jt][2], dpt[jt][3]);
+                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local0][tsuki_fa_swizzle_col32(kv_local0, qc0)]) = ds_u32[jt][0];
+                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local1][tsuki_fa_swizzle_col32(kv_local1, qc0)]) = ds_u32[jt][1];
+            }
+            // GEMM 4: dK += dS^T @ Q_32 (register-direct dS^T)
+#pragma unroll
+            for (int32_t k_half = 0; k_half < 2; ++k_half) {
+                int32_t t0 = k_half * 2;
+                int32_t t1 = t0 + 1;
+                int32_t q_row = k_half * 16 + ld_trans_row_off;
+                uint32_t ds_a0 = ds_u32[t0][0];
+                uint32_t ds_a1 = ds_u32[t0][1];
+                uint32_t ds_a2 = ds_u32[t1][0];
+                uint32_t ds_a3 = ds_u32[t1][1];
+#pragma unroll
+                for (int32_t j = 0; j < 16; j += 2) {
+                    uint32_t qb0_0, qb1_0, qb0_1, qb1_1;
+                    tsuki_ldmatrix_x4_trans(
+                        qb0_0, qb1_0, qb0_1, qb1_1,
+                        &sQ[q_row][tsuki_fa_swizzle_col(q_row, (j + ld_trans_j_off) * 8)]
+                    );
+                    tsuki_mma_m16n8k16_bf16_f32(dk_acc[j][0], dk_acc[j][1], dk_acc[j][2], dk_acc[j][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_0, qb1_0);
+                    tsuki_mma_m16n8k16_bf16_f32(dk_acc[j + 1][0], dk_acc[j + 1][1], dk_acc[j + 1][2], dk_acc[j + 1][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_1, qb1_1);
+                }
             }
             __syncthreads();
             if (has_next) {
                 tsuki_cp_async_bf16_tile_128_lhd_swizzled<32, THREADS>(do_head, row_stride, next_q_base, seq_q, sDO);
+                tsuki_cp_async_bf16_tile_128_lhd_swizzled<32, THREADS>(q_head, row_stride, next_q_base, seq_q, sQ);
                 tsuki_cp_async_commit();
+                if (threadIdx.x < 32) {
+                    int32_t qr = next_q_base + static_cast<int32_t>(threadIdx.x);
+                    if (qr < seq_q) {
+                        float lse_val = lse[lse_head_off + qr];
+                        sNegLSE[threadIdx.x] = (lse_val > -INFINITY) ? (-lse_val * kLog2E) : -INFINITY;
+                        sD[threadIdx.x] = d_dot[lse_head_off + qr];
+                    } else {
+                        sNegLSE[threadIdx.x] = -INFINITY;
+                        sD[threadIdx.x] = 0.0f;
+                    }
+                }
             }
         } else {
             // Shared sDO / sDS_T path: finish sDO reads before overwriting sDO with sDS_T.
@@ -6963,49 +7043,47 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
 #pragma unroll
             for (int32_t jt = 0; jt < 4; ++jt) {
                 int32_t qc0 = jt * 8 + tid * 2;
-                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local0][tsuki_fa_swizzle_col32(kv_local0, qc0)]) =
-                    tsuki_pack_bf16x2_f32(dpt[jt][0], dpt[jt][1]);
-                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local1][tsuki_fa_swizzle_col32(kv_local1, qc0)]) =
-                    tsuki_pack_bf16x2_f32(dpt[jt][2], dpt[jt][3]);
+                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local0][tsuki_fa_swizzle_col32(kv_local0, qc0)]) = ds_u32[jt][0];
+                *reinterpret_cast<uint32_t*>(&sDS_T[kv_local1][tsuki_fa_swizzle_col32(kv_local1, qc0)]) = ds_u32[jt][1];
             }
-        }
 
-        // GEMM 4: dK += dS^T @ Q_32 (register-direct dS^T)
+            // GEMM 4: dK += dS^T @ Q_32 (register-direct dS^T)
 #pragma unroll
-        for (int32_t k_half = 0; k_half < 2; ++k_half) {
-            int32_t t0 = k_half * 2;
-            int32_t t1 = t0 + 1;
-            int32_t q_row = k_half * 16 + ld_trans_row_off;
-            uint32_t ds_a0 = tsuki_pack_bf16x2_f32(dpt[t0][0], dpt[t0][1]);
-            uint32_t ds_a1 = tsuki_pack_bf16x2_f32(dpt[t0][2], dpt[t0][3]);
-            uint32_t ds_a2 = tsuki_pack_bf16x2_f32(dpt[t1][0], dpt[t1][1]);
-            uint32_t ds_a3 = tsuki_pack_bf16x2_f32(dpt[t1][2], dpt[t1][3]);
+            for (int32_t k_half = 0; k_half < 2; ++k_half) {
+                int32_t t0 = k_half * 2;
+                int32_t t1 = t0 + 1;
+                int32_t q_row = k_half * 16 + ld_trans_row_off;
+                uint32_t ds_a0 = ds_u32[t0][0];
+                uint32_t ds_a1 = ds_u32[t0][1];
+                uint32_t ds_a2 = ds_u32[t1][0];
+                uint32_t ds_a3 = ds_u32[t1][1];
 #pragma unroll
-            for (int32_t j = 0; j < 16; j += 2) {
-                uint32_t qb0_0, qb1_0, qb0_1, qb1_1;
-                tsuki_ldmatrix_x4_trans(
-                    qb0_0, qb1_0, qb0_1, qb1_1,
-                    &sQ[q_row][tsuki_fa_swizzle_col(q_row, (j + ld_trans_j_off) * 8)]
-                );
-                tsuki_mma_m16n8k16_bf16_f32(dk_acc[j][0], dk_acc[j][1], dk_acc[j][2], dk_acc[j][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_0, qb1_0);
-                tsuki_mma_m16n8k16_bf16_f32(dk_acc[j + 1][0], dk_acc[j + 1][1], dk_acc[j + 1][2], dk_acc[j + 1][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_1, qb1_1);
+                for (int32_t j = 0; j < 16; j += 2) {
+                    uint32_t qb0_0, qb1_0, qb0_1, qb1_1;
+                    tsuki_ldmatrix_x4_trans(
+                        qb0_0, qb1_0, qb0_1, qb1_1,
+                        &sQ[q_row][tsuki_fa_swizzle_col(q_row, (j + ld_trans_j_off) * 8)]
+                    );
+                    tsuki_mma_m16n8k16_bf16_f32(dk_acc[j][0], dk_acc[j][1], dk_acc[j][2], dk_acc[j][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_0, qb1_0);
+                    tsuki_mma_m16n8k16_bf16_f32(dk_acc[j + 1][0], dk_acc[j + 1][1], dk_acc[j + 1][2], dk_acc[j + 1][3], ds_a0, ds_a1, ds_a2, ds_a3, qb0_1, qb1_1);
+                }
             }
-        }
 
-        // Ensure all warps done with sQ / sNegLSE / sD (and sDS_T stores for !SEPARATE_DS) before launching sQ(next)
-        __syncthreads();
-        if (has_next) {
-            tsuki_cp_async_bf16_tile_128_lhd_swizzled<32, THREADS>(q_head, row_stride, next_q_base, seq_q, sQ);
-            tsuki_cp_async_commit();
-            if (threadIdx.x < 32) {
-                int32_t qr = next_q_base + static_cast<int32_t>(threadIdx.x);
-                if (qr < seq_q) {
-                    float lse_val = lse[lse_head_off + qr];
-                    sNegLSE[threadIdx.x] = (lse_val > -INFINITY) ? (-lse_val * kLog2E) : -INFINITY;
-                    sD[threadIdx.x] = d_dot[lse_head_off + qr];
-                } else {
-                    sNegLSE[threadIdx.x] = -INFINITY;
-                    sD[threadIdx.x] = 0.0f;
+            // Ensure all warps done with sQ / sNegLSE / sD / sDS_T stores before launching sQ(next)
+            __syncthreads();
+            if (has_next) {
+                tsuki_cp_async_bf16_tile_128_lhd_swizzled<32, THREADS>(q_head, row_stride, next_q_base, seq_q, sQ);
+                tsuki_cp_async_commit();
+                if (threadIdx.x < 32) {
+                    int32_t qr = next_q_base + static_cast<int32_t>(threadIdx.x);
+                    if (qr < seq_q) {
+                        float lse_val = lse[lse_head_off + qr];
+                        sNegLSE[threadIdx.x] = (lse_val > -INFINITY) ? (-lse_val * kLog2E) : -INFINITY;
+                        sD[threadIdx.x] = d_dot[lse_head_off + qr];
+                    } else {
+                        sNegLSE[threadIdx.x] = -INFINITY;
+                        sD[threadIdx.x] = 0.0f;
+                    }
                 }
             }
         }
@@ -7093,9 +7171,9 @@ __device__ __forceinline__ void tsuki_fa2_bwd_dkvdq_q32_impl(
             }
         }
 
-        if (SEPARATE_DS) {
+        if constexpr (SEPARATE_DS) {
             if (has_next) {
-                tsuki_cp_async_wait<1>();
+                tsuki_cp_async_wait<0>();
                 __syncthreads();
             }
         } else {
@@ -10371,6 +10449,7 @@ __device__ __forceinline__ void tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl(
     int32_t rows,
     int32_t out_dim,
     float grad_scale,
+    int32_t s_id,
     int32_t split_n,
     float* __restrict__ dh_f32_ws,
     int32_t* __restrict__ tile_done
@@ -10384,7 +10463,6 @@ __device__ __forceinline__ void tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl(
     int32_t n_blk_start = 0;
     int32_t n_blk_count = num_n_blks;
     if constexpr (SPLIT_N) {
-        const int32_t s_id = static_cast<int32_t>(blockIdx.y);
         const int32_t base_cnt = num_n_blks / split_n;
         const int32_t rem = num_n_blks % split_n;
         n_blk_count = base_cnt + (s_id < rem ? 1 : 0);
@@ -10630,7 +10708,7 @@ __global__ __launch_bounds__(128, 2) void k_lora_bwd_grad_up_and_dh_bf16_r32(
 ) {
     tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl<false>(
         dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld, rows, out_dim, grad_scale,
-        1, nullptr, nullptr
+        0, 1, nullptr, nullptr
     );
 }
 
@@ -10652,7 +10730,97 @@ __global__ __launch_bounds__(128, 2) void k_lora_bwd_grad_up_and_dh_bf16_r32_spl
 ) {
     tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl<true>(
         dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld, rows, out_dim, grad_scale,
-        split_n, dh_f32_ws, tile_done
+        static_cast<int32_t>(blockIdx.y), split_n, dh_f32_ws, tile_done
+    );
+}
+
+struct TsukiLoraBwdGroup3 {
+    const uint16_t* dy0;
+    const uint16_t* dy1;
+    const uint16_t* dy2;
+    const uint16_t* h0;
+    const uint16_t* h1;
+    const uint16_t* h2;
+    const uint16_t* up0;
+    const uint16_t* up1;
+    const uint16_t* up2;
+    float* grad_up0;
+    float* grad_up1;
+    float* grad_up2;
+    uint16_t* dh0;
+    uint16_t* dh1;
+    uint16_t* dh2;
+};
+
+__device__ __forceinline__ void tsuki_select_lora_group(
+    const TsukiLoraBwdGroup3& grp,
+    int32_t g,
+    const uint16_t*& dy,
+    const uint16_t*& h,
+    const uint16_t*& up,
+    float*& grad_up,
+    uint16_t*& dh
+) {
+    dy = (g == 0) ? grp.dy0 : ((g == 1) ? grp.dy1 : grp.dy2);
+    h = (g == 0) ? grp.h0 : ((g == 1) ? grp.h1 : grp.h2);
+    up = (g == 0) ? grp.up0 : ((g == 1) ? grp.up1 : grp.up2);
+    grad_up = (g == 0) ? grp.grad_up0 : ((g == 1) ? grp.grad_up1 : grp.grad_up2);
+    dh = (g == 0) ? grp.dh0 : ((g == 1) ? grp.dh1 : grp.dh2);
+}
+
+__global__ __launch_bounds__(128, 2) void k_lora_bwd_grad_up_and_dh_bf16_r32_group(
+    TsukiLoraBwdGroup3 grp,
+    int64_t dy_ld,
+    int64_t h_ld,
+    int64_t dh_ld,
+    int32_t group_count,
+    int32_t rows,
+    int32_t out_dim,
+    float grad_scale
+) {
+    const int32_t g = static_cast<int32_t>(blockIdx.y);
+    if (g >= group_count) return;
+    const uint16_t* dy = nullptr;
+    const uint16_t* h = nullptr;
+    const uint16_t* up = nullptr;
+    float* grad_up = nullptr;
+    uint16_t* dh = nullptr;
+    tsuki_select_lora_group(grp, g, dy, h, up, grad_up, dh);
+    tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl<false>(
+        dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld,
+        rows, out_dim, grad_scale, 0, 1, nullptr, nullptr
+    );
+}
+
+__global__ __launch_bounds__(128, 2) void k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn(
+    TsukiLoraBwdGroup3 grp,
+    int64_t dy_ld,
+    int64_t h_ld,
+    int64_t dh_ld,
+    int32_t group_count,
+    int32_t rows,
+    int32_t out_dim,
+    float grad_scale,
+    int32_t split_n,
+    float* __restrict__ dh_f32_ws,
+    int32_t* __restrict__ tile_done
+) {
+    const int32_t gy = static_cast<int32_t>(blockIdx.y);
+    const int32_t g = gy / split_n;
+    const int32_t s_id = gy % split_n;
+    if (g >= group_count) return;
+    const uint16_t* dy = nullptr;
+    const uint16_t* h = nullptr;
+    const uint16_t* up = nullptr;
+    float* grad_up = nullptr;
+    uint16_t* dh = nullptr;
+    tsuki_select_lora_group(grp, g, dy, h, up, grad_up, dh);
+    const int32_t m_blks = (rows + 127) / 128;
+    float* ws_g = dh_f32_ws + static_cast<int64_t>(g) * rows * 32;
+    int32_t* td_g = tile_done + static_cast<int64_t>(g) * m_blks;
+    tsuki_lora_bwd_grad_up_and_dh_bf16_r32_impl<true>(
+        dy, dy_ld, h, h_ld, up, grad_up, dh, dh_ld,
+        rows, out_dim, grad_scale, s_id, split_n, ws_g, td_g
     );
 }
 
@@ -10701,14 +10869,63 @@ static int32_t tsuki_ensure_lora_bwd_smem_configured() {
         "cudaFuncSetAttribute(k_lora_bwd_grad_up_and_dh_bf16_r32_splitn, carveout)"
     );
     if (rc != 0) return rc;
+    rc = check_cuda(
+        cudaFuncSetAttribute(
+            k_lora_bwd_grad_up_and_dh_bf16_r32_group,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kLoraBwdFusedSmemBytes)
+        ),
+        "cudaFuncSetAttribute(k_lora_bwd_grad_up_and_dh_bf16_r32_group, maxSmem)"
+    );
+    if (rc != 0) return rc;
+    rc = check_cuda(
+        cudaFuncSetAttribute(
+            k_lora_bwd_grad_up_and_dh_bf16_r32_group,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared
+        ),
+        "cudaFuncSetAttribute(k_lora_bwd_grad_up_and_dh_bf16_r32_group, carveout)"
+    );
+    if (rc != 0) return rc;
+    rc = check_cuda(
+        cudaFuncSetAttribute(
+            k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(kLoraBwdFusedSmemBytes)
+        ),
+        "cudaFuncSetAttribute(k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn, maxSmem)"
+    );
+    if (rc != 0) return rc;
+    rc = check_cuda(
+        cudaFuncSetAttribute(
+            k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared
+        ),
+        "cudaFuncSetAttribute(k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn, carveout)"
+    );
+    if (rc != 0) return rc;
     s_lora_bwd_smem_configured_dev.store(active_dev, std::memory_order_release);
     return 0;
 }
 
-static int32_t tsuki_ensure_lora_splitn_ws(int32_t rows) {
-    std::lock_guard<std::mutex> lk(s_lora_splitn_ws_mu);
-    const int32_t m_blks = (rows + 127) / 128;
-    if (rows > s_lora_dh_f32_ws_rows) {
+static int32_t tsuki_ensure_lora_splitn_ws_locked(int32_t rows, int32_t group_count = 1) {
+    if (rows <= 0 || group_count <= 0) {
+        set_error_str("tsuki_ensure_lora_splitn_ws_locked invalid rows/group_count");
+        return -3;
+    }
+    const int64_t rows_64 = static_cast<int64_t>(rows);
+    const int64_t group_64 = static_cast<int64_t>(group_count);
+    const int64_t total_rows_64 = rows_64 * group_64;
+    const int64_t total_blks_64 = ((rows_64 + 127) / 128) * group_64;
+    const int64_t max_i32 = static_cast<int64_t>((std::numeric_limits<int32_t>::max)());
+    if (total_rows_64 > max_i32 || total_blks_64 > max_i32) {
+        set_error_str("tsuki_ensure_lora_splitn_ws_locked workspace row/block count overflow");
+        return -3;
+    }
+    const int32_t total_rows = static_cast<int32_t>(total_rows_64);
+    const int32_t total_blks = static_cast<int32_t>(total_blks_64);
+    if (total_rows > s_lora_dh_f32_ws_rows) {
         if (s_lora_dh_f32_ws != nullptr) {
             int32_t rc = check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(lora_dh_ws)");
             if (rc != 0) return rc;
@@ -10716,7 +10933,7 @@ static int32_t tsuki_ensure_lora_splitn_ws(int32_t rows) {
             s_lora_dh_f32_ws = nullptr;
             s_lora_dh_f32_ws_rows = 0;
         }
-        const size_t bytes = static_cast<size_t>(rows) * 32 * sizeof(float);
+        const size_t bytes = static_cast<size_t>(total_rows) * 32 * sizeof(float);
         float* ptr = nullptr;
         int32_t rc = check_cuda(cudaMalloc(&ptr, bytes), "cudaMalloc(lora_dh_f32_ws)");
         if (rc != 0) return rc;
@@ -10726,9 +10943,9 @@ static int32_t tsuki_ensure_lora_splitn_ws(int32_t rows) {
             return rc;
         }
         s_lora_dh_f32_ws = ptr;
-        s_lora_dh_f32_ws_rows = rows;
+        s_lora_dh_f32_ws_rows = total_rows;
     }
-    if (m_blks > s_lora_tile_done_ws_blks) {
+    if (total_blks > s_lora_tile_done_ws_blks) {
         if (s_lora_tile_done_ws != nullptr) {
             int32_t rc = check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(lora_tile_ws)");
             if (rc != 0) return rc;
@@ -10736,7 +10953,7 @@ static int32_t tsuki_ensure_lora_splitn_ws(int32_t rows) {
             s_lora_tile_done_ws = nullptr;
             s_lora_tile_done_ws_blks = 0;
         }
-        const size_t bytes = static_cast<size_t>(m_blks) * sizeof(int32_t);
+        const size_t bytes = static_cast<size_t>(total_blks) * sizeof(int32_t);
         int32_t* ptr = nullptr;
         int32_t rc = check_cuda(cudaMalloc(&ptr, bytes), "cudaMalloc(lora_tile_done_ws)");
         if (rc != 0) return rc;
@@ -10746,7 +10963,7 @@ static int32_t tsuki_ensure_lora_splitn_ws(int32_t rows) {
             return rc;
         }
         s_lora_tile_done_ws = ptr;
-        s_lora_tile_done_ws_blks = m_blks;
+        s_lora_tile_done_ws_blks = total_blks;
     }
     return 0;
 }
@@ -10822,7 +11039,8 @@ int32_t tsuki_lora_bwd_grad_up_and_dh_bf16_r32_splitn_strided(
         return check_kernel("k_lora_bwd_grad_up_and_dh_bf16_r32");
     }
 
-    int32_t ws_rc = tsuki_ensure_lora_splitn_ws(rows);
+    std::lock_guard<std::mutex> lk(s_lora_splitn_ws_mu);
+    int32_t ws_rc = tsuki_ensure_lora_splitn_ws_locked(rows);
     if (ws_rc != 0) return ws_rc;
     dim3 grid(static_cast<unsigned int>((rows + 127) / 128), static_cast<unsigned int>(eff_split_n), 1);
     dim3 block(128, 1, 1);
@@ -11051,6 +11269,326 @@ int32_t tsuki_lora_bwd_autotune_select_strided(
             dev_id, sm_count, rows, out_dim, ms_cublas,
             split_ms[0], split_ms[1], split_ms[2], split_ms[3], split_ms[4],
             (selected < 0) ? "cublas" : "fused_split"
+        );
+        if (selected > 0) {
+            std::fprintf(stderr, "%d", selected);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    *out_mode = selected;
+    return 0;
+}
+
+int32_t tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided(
+    const uint16_t* const* dy_ptrs,
+    int64_t dy_ld,
+    const uint16_t* const* h_ptrs,
+    int64_t h_ld,
+    const uint16_t* const* up_ptrs,
+    float* const* grad_up_ptrs,
+    uint16_t* const* dh_ptrs,
+    int64_t dh_ld,
+    int32_t group_count,
+    int32_t rows,
+    int32_t out_dim,
+    float grad_scale,
+    int32_t split_n
+) {
+    if (group_count <= 0 || group_count > 3) {
+        set_error_str("tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided group_count must be in 1..=3");
+        return -3;
+    }
+    if (split_n <= 0) {
+        set_error_str("tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided invalid split_n");
+        return -3;
+    }
+    if (!dy_ptrs || !h_ptrs || !up_ptrs || !grad_up_ptrs || !dh_ptrs) {
+        set_error_str("tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided null pointer array");
+        return -3;
+    }
+    TsukiLoraBwdGroup3 grp{};
+    for (int32_t g = 0; g < group_count; ++g) {
+        int32_t v = tsuki_validate_lora_bwd_fused_args(
+            dy_ptrs[g], dy_ld, h_ptrs[g], h_ld, up_ptrs[g], grad_up_ptrs[g], dh_ptrs[g], dh_ld,
+            rows, out_dim, true
+        );
+        if (v != 0) return (v > 0) ? 0 : v;
+    }
+    grp.dy0 = dy_ptrs[0];
+    grp.h0 = h_ptrs[0];
+    grp.up0 = up_ptrs[0];
+    grp.grad_up0 = grad_up_ptrs[0];
+    grp.dh0 = dh_ptrs[0];
+    if (group_count > 1) {
+        grp.dy1 = dy_ptrs[1];
+        grp.h1 = h_ptrs[1];
+        grp.up1 = up_ptrs[1];
+        grp.grad_up1 = grad_up_ptrs[1];
+        grp.dh1 = dh_ptrs[1];
+    }
+    if (group_count > 2) {
+        grp.dy2 = dy_ptrs[2];
+        grp.h2 = h_ptrs[2];
+        grp.up2 = up_ptrs[2];
+        grp.grad_up2 = grad_up_ptrs[2];
+        grp.dh2 = dh_ptrs[2];
+    }
+    int32_t cfg_rc = tsuki_ensure_lora_bwd_smem_configured();
+    if (cfg_rc != 0) return cfg_rc;
+
+    const int32_t num_n_blks = out_dim / 64;
+    const int32_t eff_split_n = (split_n < num_n_blks) ? split_n : num_n_blks;
+    if (eff_split_n <= 1) {
+        dim3 grid(static_cast<unsigned int>((rows + 127) / 128), static_cast<unsigned int>(group_count), 1);
+        dim3 block(128, 1, 1);
+        k_lora_bwd_grad_up_and_dh_bf16_r32_group<<<grid, block, kLoraBwdFusedSmemBytes>>>(
+            grp, dy_ld, h_ld, dh_ld, group_count, rows, out_dim, grad_scale
+        );
+        return check_kernel("k_lora_bwd_grad_up_and_dh_bf16_r32_group");
+    }
+
+    std::lock_guard<std::mutex> lk(s_lora_splitn_ws_mu);
+    int32_t ws_rc = tsuki_ensure_lora_splitn_ws_locked(rows, group_count);
+    if (ws_rc != 0) return ws_rc;
+    dim3 grid(
+        static_cast<unsigned int>((rows + 127) / 128),
+        static_cast<unsigned int>(group_count * eff_split_n),
+        1
+    );
+    dim3 block(128, 1, 1);
+    k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn<<<grid, block, kLoraBwdFusedSmemBytes>>>(
+        grp, dy_ld, h_ld, dh_ld, group_count, rows, out_dim, grad_scale,
+        eff_split_n, s_lora_dh_f32_ws, s_lora_tile_done_ws
+    );
+    return check_kernel("k_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn");
+}
+
+int32_t tsuki_lora_bwd_group_autotune_query(
+    int32_t group_count,
+    int32_t rows,
+    int32_t out_dim,
+    int32_t* out_cached
+) {
+    if (out_cached == nullptr) {
+        set_error_str("tsuki_lora_bwd_group_autotune_query null out_cached");
+        return -3;
+    }
+    *out_cached = 0;
+    if (group_count <= 0 || group_count > 3 || rows < 64 || out_dim <= 0 || (out_dim % 64) != 0) {
+        return 0;
+    }
+    int32_t dev_id = s_active_device;
+    if (dev_id < 0) {
+        int32_t rc = check_cuda(cudaGetDevice(&dev_id), "cudaGetDevice(lora_bwd_group_query)");
+        if (rc != 0) return rc;
+    }
+    LoraBwdGroupTuneKey key{dev_id, group_count, rows, out_dim};
+    std::lock_guard<std::mutex> lk(s_lora_bwd_group_tune_mu);
+    auto it = s_lora_bwd_group_tune_cache.find(key);
+    if (it != s_lora_bwd_group_tune_cache.end()) {
+        *out_cached = it->second;
+    }
+    return 0;
+}
+
+int32_t tsuki_lora_bwd_group_autotune_select_strided(
+    const uint16_t* const* dy_ptrs,
+    int64_t dy_ld,
+    const uint16_t* const* h_ptrs,
+    int64_t h_ld,
+    const uint16_t* const* up_ptrs,
+    uint16_t* const* dh_ptrs,
+    int64_t dh_ld,
+    int32_t group_count,
+    int32_t rows,
+    int32_t out_dim,
+    float grad_scale,
+    int32_t verbose,
+    int32_t* out_mode
+) {
+    if (out_mode == nullptr) {
+        set_error_str("tsuki_lora_bwd_group_autotune_select_strided null out_mode");
+        return -3;
+    }
+    *out_mode = -1;
+    if (group_count <= 0 || group_count > 3 || rows < 64 || out_dim <= 0 || (out_dim % 64) != 0
+        || (dy_ld & 7) != 0 || (h_ld & 7) != 0 || (dh_ld & 7) != 0) {
+        return 0;
+    }
+    if (dy_ld < out_dim || h_ld < 32 || dh_ld < 32) {
+        return 0;
+    }
+    if (!dy_ptrs || !h_ptrs || !up_ptrs || !dh_ptrs) {
+        set_error_str("tsuki_lora_bwd_group_autotune_select_strided null pointer array");
+        return -3;
+    }
+    for (int32_t g = 0; g < group_count; ++g) {
+        if (!dy_ptrs[g] || !h_ptrs[g] || !up_ptrs[g] || !dh_ptrs[g]) {
+            set_error_str("tsuki_lora_bwd_group_autotune_select_strided null element pointer");
+            return -3;
+        }
+        if (!tsuki_is_aligned16(dy_ptrs[g]) || !tsuki_is_aligned16(h_ptrs[g])
+            || !tsuki_is_aligned16(up_ptrs[g]) || !tsuki_is_aligned16(dh_ptrs[g])) {
+            return 0;
+        }
+        for (int32_t j = 0; j < group_count; ++j) {
+            if (dh_ptrs[g] == dy_ptrs[j] || dh_ptrs[g] == h_ptrs[j] || dh_ptrs[g] == up_ptrs[j]
+                || (g != j && dh_ptrs[g] == dh_ptrs[j])) {
+                *out_mode = -1;
+                return 0;
+            }
+        }
+    }
+
+    int32_t dev_id = s_active_device;
+    if (dev_id < 0) {
+        int32_t rc = check_cuda(cudaGetDevice(&dev_id), "cudaGetDevice(lora_bwd_group_autotune)");
+        if (rc != 0) return rc;
+    }
+    LoraBwdGroupTuneKey key{dev_id, group_count, rows, out_dim};
+    {
+        std::lock_guard<std::mutex> lk(s_lora_bwd_group_tune_mu);
+        auto it = s_lora_bwd_group_tune_cache.find(key);
+        if (it != s_lora_bwd_group_tune_cache.end()) {
+            *out_mode = it->second;
+            return 0;
+        }
+    }
+
+    int32_t sm_count = 1;
+    int32_t rc = check_cuda(
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_id),
+        "cudaDeviceGetAttribute(sm_count)"
+    );
+    if (rc != 0) return rc;
+    if (sm_count < 1) sm_count = 1;
+
+    float* grad_up_tmp = nullptr;
+    const size_t gu_elems_per = static_cast<size_t>(out_dim) * 32;
+    const size_t gu_bytes = static_cast<size_t>(group_count) * gu_elems_per * sizeof(float);
+    rc = check_cuda(cudaMalloc(&grad_up_tmp, gu_bytes), "cudaMalloc(lora_group_autotune_gu_tmp)");
+    if (rc != 0) return rc;
+    rc = check_cuda(cudaMemset(grad_up_tmp, 0, gu_bytes), "cudaMemset(lora_group_autotune_gu_tmp)");
+    if (rc != 0) {
+        cudaFree(grad_up_tmp);
+        return rc;
+    }
+    float* gu_ptrs[3] = {
+        grad_up_tmp,
+        grad_up_tmp + gu_elems_per,
+        grad_up_tmp + 2 * gu_elems_per,
+    };
+
+    cudaEvent_t ev_s = nullptr;
+    cudaEvent_t ev_e = nullptr;
+    rc = check_cuda(cudaEventCreate(&ev_s), "cudaEventCreate(lora_bwd_group_s)");
+    if (rc != 0) {
+        cudaFree(grad_up_tmp);
+        return rc;
+    }
+    rc = check_cuda(cudaEventCreate(&ev_e), "cudaEventCreate(lora_bwd_group_e)");
+    if (rc != 0) {
+        cudaEventDestroy(ev_s);
+        cudaFree(grad_up_tmp);
+        return rc;
+    }
+
+    auto time_gpu_op = [&](auto&& fn, float* out_ms) -> int32_t {
+        constexpr int kWarmup = 1;
+        constexpr int kIters = 3;
+        for (int i = 0; i < kWarmup; ++i) {
+            int32_t r = fn();
+            if (r != 0) return r;
+        }
+        int32_t r = check_cuda(cudaEventRecord(ev_s, nullptr), "cudaEventRecord(lora_bwd_group_s)");
+        if (r != 0) return r;
+        for (int i = 0; i < kIters; ++i) {
+            r = fn();
+            if (r != 0) return r;
+        }
+        r = check_cuda(cudaEventRecord(ev_e, nullptr), "cudaEventRecord(lora_bwd_group_e)");
+        if (r != 0) return r;
+        r = check_cuda(cudaEventSynchronize(ev_e), "cudaEventSynchronize(lora_bwd_group_e)");
+        if (r != 0) return r;
+        float ms = 0.0f;
+        r = check_cuda(cudaEventElapsedTime(&ms, ev_s, ev_e), "cudaEventElapsedTime(lora_bwd_group)");
+        if (r != 0) return r;
+        *out_ms = ms / static_cast<float>(kIters);
+        return 0;
+    };
+
+    float ms_cublas = 0.0f;
+    rc = time_gpu_op([&]() -> int32_t {
+        for (int32_t g = 0; g < group_count; ++g) {
+            int32_t r1 = tsuki_gemm_bf16_f32out_strided(
+                dy_ptrs[g], static_cast<int32_t>(dy_ld),
+                h_ptrs[g], static_cast<int32_t>(h_ld),
+                gu_ptrs[g], 32,
+                out_dim, 32, rows,
+                1, 0, grad_scale, 1.0f
+            );
+            if (r1 != 0) return r1;
+            int32_t r2 = tsuki_gemm_bf16_strided(
+                rows, 32, out_dim,
+                dy_ptrs[g], static_cast<int32_t>(dy_ld), 0,
+                up_ptrs[g], 32, 0,
+                dh_ptrs[g], static_cast<int32_t>(dh_ld),
+                1.0f, 0.0f
+            );
+            if (r2 != 0) return r2;
+        }
+        return 0;
+    }, &ms_cublas);
+
+    static constexpr int32_t kCandidateSplits[4] = {1, 2, 4, 8};
+    float split_ms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int32_t m_blks = (rows + 127) / 128;
+    const int32_t num_n_blks = out_dim / 64;
+
+    int32_t best_split = 0;
+    float best_fused_ms = 0.0f;
+    for (int i = 0; i < 4 && rc == 0; ++i) {
+        const int32_t sp = kCandidateSplits[i];
+        if (sp > 2 && (sp > num_n_blks || m_blks * group_count * sp > 4 * sm_count)) {
+            continue;
+        }
+        if (sp == 2 && sp > num_n_blks) {
+            continue;
+        }
+        rc = time_gpu_op([&]() -> int32_t {
+            return tsuki_lora_bwd_grad_up_and_dh_bf16_r32_group_splitn_strided(
+                dy_ptrs, dy_ld, h_ptrs, h_ld, up_ptrs, gu_ptrs, dh_ptrs, dh_ld,
+                group_count, rows, out_dim, grad_scale, sp
+            );
+        }, &split_ms[i]);
+        if (rc != 0) break;
+        if (split_ms[i] > 0.0f) {
+            if (best_split == 0 || split_ms[i] < best_fused_ms * (best_split == 1 && sp > 1 ? 0.99f : 1.0f)) {
+                best_split = sp;
+                best_fused_ms = split_ms[i];
+            }
+        }
+    }
+
+    cudaEventDestroy(ev_s);
+    cudaEventDestroy(ev_e);
+    cudaFree(grad_up_tmp);
+    if (rc != 0) return rc;
+
+    const int32_t selected = (best_split > 0 && best_fused_ms > 0.0f && ms_cublas > 0.0f && best_fused_ms < ms_cublas * 0.98f)
+        ? best_split
+        : -1;
+    {
+        std::lock_guard<std::mutex> lk(s_lora_bwd_group_tune_mu);
+        s_lora_bwd_group_tune_cache[key] = selected;
+    }
+    if (verbose != 0) {
+        std::fprintf(
+            stderr,
+            "[lora-bwd-group-autotune] dev=%d sm=%d g=%d shape=(rows=%d,out_dim=%d) cublas=%.3fms split(1=%.3f,2=%.3f,4=%.3f,8=%.3f) -> %s",
+            dev_id, sm_count, group_count, rows, out_dim, ms_cublas,
+            split_ms[0], split_ms[1], split_ms[2], split_ms[3],
+            (selected < 0) ? "cublas" : "group_split"
         );
         if (selected > 0) {
             std::fprintf(stderr, "%d", selected);
