@@ -1,6 +1,6 @@
 [English](README.md) | [日本語](README.ja.md)
 
-# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.2.0`
+# Tsuki Anima LoRA Factory (`tsuki-anima-rs`) — `v0.2.1`
 
 **Anima 2B DiT** 向けの、**Python・PyTorch・仮想環境（venv）不要**、かつ **量子化なし** で動く純 Rust + CUDA 製 LoRA 学習ツールです。
 
@@ -135,22 +135,22 @@ dataset_raw/
 
 ---
 
-## VRAM 調整と `v0.2.0` 実測パフォーマンス
+## VRAM 調整と `v0.2.1` 実測パフォーマンス
 
 ### GPU メモリに合わせた調整
 - `--grad-ckpt auto`（推奨）は実行時に `cudaMemGetInfo` で空き VRAM を取得し、`--vram-reserve-mb`（既定 `1536` MiB）を残した範囲で活性キャッシュを自動確保します。
 - 手動で `full`（最小 VRAM）、`mlp`（MLP のみキャッシュ）、`none`（全 28 ブロックキャッシュ）や `--grad-ckpt-keep-blocks <N>`（キャッシュするブロック数上限）を指定することも可能です。
 
-### `v0.2.0` 実測ベンチマーク（NVIDIA L4, `sm_89`, 22 GiB, 72W TDP）
+### `v0.2.1` 実測ベンチマーク（NVIDIA L4, `sm_89`, 22 GiB, 72W TDP）
 計測条件: `--mode character`（`rank=32`, `alpha=32`, Phase A `260` steps × `grad_accum=2`, Phase B refine `45` steps, 学習画像 `14` 枚, Canary `32` 枚, `--grad-ckpt auto`）
 
-| 計測項目 | `v0.1.0` 実測値 | `v0.2.0` 実測値 |
-|---|---:|---:|
-| **合計実行時間** | `689.886 s`（約 11.5 分） | **`660.690 s`**（約 11.0 分 / **-29.2 s**） |
-| **ピーク VRAM** | `16,028 MiB` | `16,030 MiB` |
-| **Final Canary Drift** | `0.018604` | `0.019182` |
-| **平均 GPU 使用率** | `98.2%` | `96.8%` |
-| **平均消費電力 / SM クロック** | `71.5 W` / `1156.7 MHz` | `70.4 W`（72W TDP 上限） / `1223.4 MHz` |
+| 計測項目 | `v0.1.0` 実測値 | `v0.2.0` 実測値 | `v0.2.1` 実測値 |
+|---|---:|---:|---:|
+| **合計実行時間** | `689.886 s`（約 11.5 分） | `660.690 s`（約 11.0 分） | **`653.309 s`**（約 10.9 分 / `v0.1.0` 比 **-36.6 s**・`v0.2.0` 比 **-7.4 s**） |
+| **ピーク VRAM** | `16,028 MiB` | `16,030 MiB` | `16,030 MiB` |
+| **Final Canary Drift** | `0.018604` | `0.019182` | `0.019112` |
+| **平均 GPU 使用率** | `98.2%` | `96.8%` | `96.5%` |
+| **平均消費電力 / SM クロック** | `71.5 W` / `1156.7 MHz` | `70.4 W` / `1223.4 MHz` | `69.7 W`（72W TDP 上限） / `1228.3 MHz` |
 
 ---
 
@@ -177,14 +177,14 @@ dataset_raw/
 <details>
 <summary>カスタム CUDA カーネルと最適化実装 (kernels/tsuki_cuda.cu)</summary>
 
-- **手書き SM 8.0+ Tensor Core FlashAttention-2**: Forward（`b64` / `b128`、`TSUKI_FA2_FWD_MODE=auto`）と Backward を実装し、形状ごとの CUDA Event オートチューン（`TSUKI_FA2_BWD_MODE=auto`）により真 5-GEMM レジスタ融合 1-kernel（`1k_b64q32` / `1k_b128q32` / `1k_b64q64`）と決定的 2-kernel（`b64` / `b128` / `b32q64`）を実測で自動選択します。
+- **手書き SM 8.0+ Tensor Core FlashAttention-2**: Forward（`b64` / `b128`、`TSUKI_FA2_FWD_MODE=auto`）と Backward（2-barrier `cp.async` パイプライン含む）を実装し、形状ごとの CUDA Event オートチューン（`TSUKI_FA2_BWD_MODE=auto`）により真 5-GEMM レジスタ融合 1-kernel（`1k_b64q32` / `1k_b128q32` / `1k_b64q64`）と決定的 2-kernel（`b64` / `b128` / `b32q64`）を実測で自動選択します。
 - **バケット切替時の VRAM 再利用**: `LoraHCache` と空き VRAM 予算連動の `MlpH1Cache` はワークスペース最大容量（`cap_l`, `cap_ctx_len`）基準で確保されるため、アスペクト比バケットが切り替わっても `cudaFree` / `cudaMalloc` なしでそのまま再利用されます。
 - **融合＆バッチ化 GPU カーネル**:
-  - ベース SA QKV 融合 GEMM（`TSUKI_BASE_QKV_FUSED=1`）、LoRA down 行列パック（`TSUKI_LORA_PACKED=1`）。
-  - 1 パス融合 LoRA 逆伝播 `dB = dy^T @ h` + `dH = dy @ B`（`split-N` 2D グリッド＋形状別 CUDA Event オートチューン、`TSUKI_LORA_FUSED_BWD=auto`、`TSUKI_FA2_BWD_MODE=det` 時は自動無効化）。
+  - ベース SA QKV 融合 GEMM（`TSUKI_BASE_QKV_FUSED=1`）、LoRA down 行列パック（`TSUKI_LORA_PACKED=1`）、ブロック境界 LayerNorm/AdaLN + GatedElem 融合（`GatedElem 29 -> 2 calls/pass`, `3.07 -> 0.14 ms/pass`）。
+  - 1 パス融合 LoRA 逆伝播 `dB = dy^T @ h` + `dH = dy @ B`（2-way CA K/V・3-way SA Q/K/V の 1-launch グループカーネル `k_lora_bwd_grad_up_and_dh_bf16_r32_group{,_splitn}` と `split-N` 2D グリッド＋形状別 CUDA Event オートチューン、`TSUKI_LORA_FUSED_BWD=auto`、`TSUKI_FA2_BWD_MODE=det` 時は自動無効化）。
   - GPU 直接 Rectified Flow ノイズ・ターゲット生成（`k_rf_noisy_splitmix64_bf16_f32`）。
   - マルチテンソルバッチ化カーネル（`k_zero_f32_batch`, `k_sum_sq_f32_batch`, `k_adamw_step_fused_batch_f32`, `k_copy_bf16_batch`）。
-- **L4 GPU プロファイル内訳（`--profile`）**: GPU 使用率 `96.8%`（`70.4 W / 72 W` TDP）到達時の Phase A GPU 時間（`941.11 ms/pass`）は `BaseGemm`（`43.7%`）と `Fa2Bwd`（`29.4%`）が中心で、次いで `Fa2Fwd`（`9.9%`）、`LoraGemm`（`6.5%`、Phase B は `11.7%`）となっています。
+- **L4 GPU プロファイル内訳（`--profile`）**: GPU 使用率 `96.5%`（`69.7 W / 72 W` TDP）到達時の Phase A GPU 時間（`930.34 ms/pass`）は `BaseGemm`（`44.0%`）と `Fa2Bwd`（`29.3%`）が中心で、次いで `Fa2Fwd`（`9.9%`）、`LoraGemm`（`6.2%`、Phase B は `11.8%`）となっています。
 
 </details>
 
@@ -224,7 +224,7 @@ dataset_raw/
 <summary>単体テストと compute-sanitizer 検証</summary>
 
 ```bash
-# リリース版単体テスト全実行（sm_89 実機確認: 95 passed, 0 failed, 3 ignored）
+# リリース版単体テスト全実行（sm_89 実機確認: 97 passed, 0 failed, 3 ignored）
 TSUKI_CUDA_ARCH=sm_89 cargo test --release
 
 # lib 側テストバイナリに対する compute-sanitizer memcheck（bin 側バイナリではない点に注意）
